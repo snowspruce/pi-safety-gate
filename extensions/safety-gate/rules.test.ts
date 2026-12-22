@@ -279,7 +279,13 @@ expect(planTrashRewrite("rm -rf /Users/dev/Downloads/old", CWD, T) === null, "cw
 		"变量应代入成字面量路径", String(withVar?.command));
 	expect(withVar?.targets.join(" ") === "/tmp/piagent-verify/npm", "改写目标列表应只有解析后的路径",
 		JSON.stringify(withVar?.targets));
+
+	// 赋值只在它之后生效：`rm -rf $D/x; D=/tmp/z` 在 rm 那一刻 $D 还没有值
+	expect(planTrashRewrite("rm -rf $D/x; D=/tmp/zzz", CWD, T) === null,
+		"rm 之后才赋值的变量不得拿去改写", "not null");
 }
+
+severityIs("rm 之后才赋值的变量不解析", "rm -rf $D/x; D=/tmp/zzz", "dangerous");
 // mktemp -d 出来的目录：rm -rf $TMPH 是一次性内容，不拦
 allowed("mktemp 目录的删除", "TMPH=$(mktemp -d) && mkdir -p $TMPH/x && echo hi > $TMPH/x/a; rm -rf $TMPH");
 allowed("mktemp 目录带后缀", "TMP=$(mktemp -d); rm -rf $TMP/sub 2>/dev/null");

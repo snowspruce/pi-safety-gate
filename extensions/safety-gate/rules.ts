@@ -957,11 +957,12 @@ export function planTrashRewrite(
 ): { command: string; targets: string[] } | null {
 	const split = splitCommands(command);
 	if (split.parts.length === 0) return null;
-	// 同一条命令里的字面量赋值（`D=/tmp/x; rm -rf $D/npm`）才代入；别的变量照旧交回人工。
-	const { literals: vars } = scanAssignments(command);
+	// 同一条命令里的字面量赋值（`D=/tmp/x; rm -rf $D/npm`）才代入，而且只代入
+	// 目标之前出现过的赋值：`rm -rf $D/x; D=/tmp/z` 在 rm 时 $D 还没有值。
+	// 别的变量照旧交回人工。
 
 	/** 单段 `rm -rf <安全目标…>` 才改写；别的段原样保留，cwd 逐段跟踪。 */
-	const rewritePart = (part: string, segmentCwd: string): { text: string; targets: string[] } | null => {
+	const rewritePart = (part: string, segmentCwd: string, vars: Map<string, string>): { text: string; targets: string[] } | null => {
 		const tokens = tokenize(part);
 		if (tokens.length < 2) return null;
 		if (basenameOf(tokens[0]).toLowerCase() !== "rm") return null;
@@ -1001,9 +1002,13 @@ export function planTrashRewrite(
 	// 否则未改写的那段（比如 `rm -rf *`）会跟着改写后的命令一起被放行。
 	{
 		let probeCwd = cwd;
-		for (const part of split.parts) {
+		let seen = "";
+		for (let i = 0; i < split.parts.length; i++) {
+			const part = split.parts[i];
+			seen += (i > 0 ? split.separators[i - 1] ?? "" : "") + part;
+			const vars = scanAssignments(seen).literals;
 			const isRm = basenameOf(tokenize(part)[0] ?? "").toLowerCase() === "rm";
-			if (isRm && rewritePart(part, probeCwd) === null) return null;
+			if (isRm && rewritePart(part, probeCwd, vars) === null) return null;
 			const moved = cdTarget(part, probeCwd);
 			if (moved !== null) probeCwd = moved;
 		}
@@ -1011,12 +1016,15 @@ export function planTrashRewrite(
 
 	let effectiveCwd = cwd;
 	let rebuilt = "";
+	let seen = "";
 	const allTargets: string[] = [];
 	let changed = false;
 
 	for (let i = 0; i < split.parts.length; i++) {
 		const part = split.parts[i];
-		const rewritten = rewritePart(part, effectiveCwd);
+		seen += (i > 0 ? split.separators[i - 1] ?? "" : "") + part;
+		const vars = scanAssignments(seen).literals;
+		const rewritten = rewritePart(part, effectiveCwd, vars);
 		if (rewritten !== null) {
 			rebuilt += rewritten.text;
 			allTargets.push(...rewritten.targets);
@@ -1169,10 +1177,14 @@ export function analyzeCommand(command: string, cwd: string, depth = 0): Finding
 	const writeThenRun = analyzeWriteThenRun(parts, command, cwd, depth);
 	if (writeThenRun) return writeThenRun;
 
-	const { literals: vars, tempVars } = scanAssignments(stripped);
-
+	// 赋值只在它之后才生效：`rm -rf $D/x; D=/tmp/z` 里 rm 看不见 $D，不能拿后面的
+	// 赋值去解析前面的目标（否则 `rm -rf $D/x; D=/tmp/z` 会被当成删 /tmp/z/x）。
 	let effectiveCwd = cwd;
-	for (const part of parts) {
+	let seen = "";
+	for (let i = 0; i < parts.length; i++) {
+		const part = parts[i];
+		seen += (i > 0 ? separators[i - 1] ?? "" : "") + part;
+		const { literals: vars, tempVars } = scanAssignments(seen);
 		const finding = analyzeSegment(part, effectiveCwd, depth, vars, tempVars);
 		if (finding) return finding;
 		const moved = cdTarget(part, effectiveCwd);

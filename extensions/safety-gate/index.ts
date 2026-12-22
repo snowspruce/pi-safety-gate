@@ -424,7 +424,8 @@ export default function (pi: ExtensionAPI) {
 			return { block: true, reason: `Path "${path}" is protected (${hit})` };
 		}
 
-		if (event.toolName === "bash") {
+		// pi-background-tasks 的 bg_run 自己 spawn shell，不走 bash 工具 —— 同样过规则。
+		if (event.toolName === "bash" || event.toolName === "bg_run") {
 			const command = event.input.command as string;
 			if (typeof command !== "string") return undefined;
 
@@ -503,6 +504,40 @@ export default function (pi: ExtensionAPI) {
 						reason: `Blocked by user${total > 1 ? ` (pass ${pass}/${total})` : ""}: ${finding.reason}`,
 					};
 				}
+			}
+			return undefined;
+		}
+
+		// 启动子 Pi 代理的工具：它调用的工具无法从参数静态核验，一律确认。
+		if (event.toolName === "bg_run_pi_attested") {
+			const prompt = typeof event.input.prompt === "string" ? event.input.prompt : "";
+			const finding: Finding = {
+				kind: "background-agent",
+				severity: "dangerous",
+				reason: "bg_run_pi_attested 会启动可调用工具的 Pi 子进程，无法静态核验其行为",
+			};
+			if (!ctx.hasUI) {
+				return { block: true, reason: `Blocked with no UI to confirm: ${finding.reason}` };
+			}
+			ctx.ui.notify(`\u26a0\ufe0f safety-gate: ${finding.reason}`, "warning");
+			const verdict = await decide(
+				ctx,
+				"\u26a0\ufe0f safety-gate",
+				terminalMessage(finding, prompt || "(\u65e0 prompt)", 1, 1),
+				finding.reason,
+				prompt || "(\u65e0 prompt)",
+			);
+			if (verdict === "busy") {
+				return { block: true, reason: `Blocked: 另一条危险命令正在等待 Kindle 确认（${finding.reason}）` };
+			}
+			if (verdict === "timeout") {
+				return {
+					block: true,
+					reason: `Blocked (no answer in ${Math.max(1, Math.round(TERMINAL_TIMEOUT_MS / 1000))}s, treated as deny): ${finding.reason}`,
+				};
+			}
+			if (verdict !== "approved") {
+				return { block: true, reason: `Blocked by user: ${finding.reason}` };
 			}
 			return undefined;
 		}

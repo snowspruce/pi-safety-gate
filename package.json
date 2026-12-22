@@ -5,7 +5,7 @@
 	"type": "module",
 	"description": "pi extension: confirm dangerous bash commands and protect credentials",
 	"scripts": {
-		"test": "node --experimental-strip-types extensions/safety-gate/rules.test.ts"
+		"test": "node --experimental-strip-types extensions/safety-gate/rules.test.ts && node --experimental-strip-types extensions/safety-gate/gate.test.ts"
 	},
 	"pi": {
 		"extensions": [

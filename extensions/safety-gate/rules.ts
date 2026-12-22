@@ -18,7 +18,7 @@ import { readdirSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join, normalize, resolve, sep } from "node:path";
 
-export type FindingKind = "dangerous-command" | "protected-path" | "unparsed";
+export type FindingKind = "dangerous-command" | "protected-path" | "unparsed" | "background-agent";
 
 /**
  * 分级由「后果有多不可逆 + 范围有多大」决定，不是由命令多吓人决定：

@@ -992,8 +992,15 @@ export function planTrashRewrite(
 			if (abs === resolve(segmentCwd)) return null; // 删 cwd 自己：交给人工
 		}
 		const tail = redirects.length > 0 ? " " + redirects.join(" ") : "";
+		// 目标不存在时要和原生 `rm -rf` 一样静默成功：直接 `mv -- a missing` 会因为
+		// missing 不存在整条失败（`rm -rf` 不存在路径是 no-op）。逐个判存在再挪；
+		// mv 自身失败（权限等）仍要让退出码非 0，用 _pi_trash_fail 记录。
 		return {
-			text: `mkdir -p '${trashDir}' && mv -- ${resolved.join(" ")} '${trashDir}/'${tail}`,
+			text:
+				`mkdir -p '${trashDir}' && { _pi_trash_fail=0; ` +
+				`for t in ${resolved.join(" ")}; do ` +
+				`if [ -e "$t" ] || [ -L "$t" ]; then mv -- "$t" '${trashDir}/' || _pi_trash_fail=1; fi; ` +
+				`done; [ "$_pi_trash_fail" = 0 ]; }${tail}`,
 			targets: resolved,
 		};
 	};

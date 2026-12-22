@@ -6,7 +6,8 @@
  * 旧版三个裸正则的主要问题就是误报（`echo 'rm -rf'`、`cat node_modules/x`）。
  */
 
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { analyzeCommand, findProtectedPath, planTrashRewrite } from "./rules.ts";
@@ -251,9 +252,10 @@ allowed("node 脚本跑构建（不拦）", "node -e 'require(\"./build.js\")'")
 	const T = "/tmp/trash/2026-01-01T00-00-00";
 	const one = planTrashRewrite("rm -rf dist", CWD, T);
 	expect(one !== null, "cwd 内单目录应可改写", String(one));
-	expect((one?.command ?? "").includes(`mv -- dist '${T}/'`), "改写命令应把目标移入废纸篓", String(one?.command));
+	expect((one?.command ?? "").includes(`for t in dist; do`), "改写命令应逐个目标处理", String(one?.command));
+	expect((one?.command ?? "").includes(`mv -- "$t" '${T}/'`), "改写命令应把目标移入废纸篓", String(one?.command));
 	const two = planTrashRewrite("rm -rf build node_modules", CWD, T);
-	expect((two?.command ?? "").includes("mv -- build node_modules"), "多目标应一起移动", String(two?.command));
+	expect((two?.command ?? "").includes("for t in build node_modules; do"), "多目标应一起处理", String(two?.command));
 	expect(planTrashRewrite("rm -r dist", CWD, T) !== null, "rm -r 也应改写", "null");
 	expect(planTrashRewrite("rm -rf /tmp/x", CWD, T) !== null, "临时目录应可改写为移走", "null");
 expect(planTrashRewrite("rm -rf /Users/dev/Downloads/old", CWD, T) === null, "cwd 外（非临时）不得改写", "not null");
@@ -269,16 +271,35 @@ expect(planTrashRewrite("rm -rf /Users/dev/Downloads/old", CWD, T) === null, "cw
 	// 重定向不是 rm 的目标（`2>/dev/null` 曾被当成第二个目标 → 含通配 → 两次确认）
 	const withRedirect = planTrashRewrite("rm -rf /tmp/x 2>/dev/null", CWD, T);
 	expect(withRedirect !== null, "带重定向的临时目录应可改写", "null");
-	expect((withRedirect?.command ?? "").includes("mv -- /tmp/x '"), "改写目标应是 /tmp/x", String(withRedirect?.command));
+	expect((withRedirect?.command ?? "").includes("for t in /tmp/x; do"), "改写目标应是 /tmp/x", String(withRedirect?.command));
 	expect((withRedirect?.command ?? "").includes("2>/dev/null"), "重定向应保留在改写后的命令末尾", String(withRedirect?.command));
 
 	// 同一条命令里的字面量赋值：`D=/tmp/x; rm -rf $D/npm` 目标可解析，不该被当成通配符
 	const withVar = planTrashRewrite("D=/tmp/piagent-verify; rm -rf $D/npm 2>/dev/null; echo hi", CWD, T);
 	expect(withVar !== null, "同命令字面量变量应可解析并改写", "null");
-	expect((withVar?.command ?? "").includes("mv -- /tmp/piagent-verify/npm '"),
+	expect((withVar?.command ?? "").includes("for t in /tmp/piagent-verify/npm; do"),
 		"变量应代入成字面量路径", String(withVar?.command));
 	expect(withVar?.targets.join(" ") === "/tmp/piagent-verify/npm", "改写目标列表应只有解析后的路径",
 		JSON.stringify(withVar?.targets));
+
+	// 真跑一遍：目标不存在时改写命令必须和 `rm -rf` 一样静默成功（exit 0），
+	// 存在的目标照样移入废纸篓；否则 `rm -rf nonexistent` 会从成功变成失败。
+	{
+		const base = mkdtempSync(join(tmpdir(), "safety-gate-trash-"));
+		mkdirSync(join(base, "a"));
+		writeFileSync(join(base, "a", "f"), "x");
+		const T2 = join(base, "trash");
+		const mixed = planTrashRewrite("rm -rf a missing", base, T2);
+		expect(mixed !== null, "混合存在/不存在目标应可改写", "null");
+		execFileSync("/bin/sh", ["-c", mixed!.command], { cwd: base, stdio: "pipe" });
+		expect(!existsSync(join(base, "a")) && existsSync(join(T2, "a", "f")),
+			"存在的目标应移入废纸篓", mixed!.command);
+		const onlyMissing = planTrashRewrite("rm -rf nothere", base, T2);
+		expect(onlyMissing !== null, "不存在目标也应可改写", "null");
+		execFileSync("/bin/sh", ["-c", onlyMissing!.command], { cwd: base, stdio: "pipe" });
+		expect(true, "只有不存在的目标时改写命令应 exit 0（否则上面会抛）", onlyMissing!.command);
+		rmSync(base, { recursive: true, force: true });
+	}
 
 	// 赋值只在它之后生效：`rm -rf $D/x; D=/tmp/z` 在 rm 那一刻 $D 还没有值
 	expect(planTrashRewrite("rm -rf $D/x; D=/tmp/zzz", CWD, T) === null,

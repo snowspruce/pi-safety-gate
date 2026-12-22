@@ -497,12 +497,18 @@ function describeTarget(profile: TargetProfile): string {
 	return `${profile.absolute}  ·  ${tags.join(" · ")}`;
 }
 
-function analyzeRm(args: string[], cwd: string): Finding | null {
+function analyzeRm(args: string[], cwd: string, vars: Map<string, string> = new Map(),
+	tempVars: Set<string> = new Set()): Finding | null {
 	const recursive = hasShortFlag(args, "r") || hasExactFlag(args, "--recursive");
 	const force = hasShortFlag(args, "f") || hasExactFlag(args, "--force");
-	const literals = args.filter((a) => !a.startsWith("-"));
+	// 同一条命令里 `D=/tmp/x; rm -rf $D/npm`：变量能解析成字面量就代入再判，
+	// 否则 `$D/npm` 会被当成通配符升级成 critical，白问两次。
+	const literals = args.filter((a) => !a.startsWith("-")).map((a) => resolveLiteral(a, vars));
 	// 清废纸篓是例行维护，不该拦，也不该计入「出 cwd / 大量文件」的判断。
 	const disposable = (target: string): boolean => {
+		// `TMPH=$(mktemp -d); ...; rm -rf $TMPH`：目标必然是一次性临时目录
+		const tempName = /^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?/.exec(target)?.[1];
+		if (tempName !== undefined && tempVars.has(tempName)) return true;
 		const expanded = expandHome(target);
 		const abs = normalize(isAbsolute(expanded) ? expanded : resolve(cwd, expanded));
 		return isDisposableEinkPath(abs) || isRegenerableCache(abs);
@@ -717,6 +723,28 @@ function scanAssignments(command: string): { literals: Map<string, string>; temp
 	return { literals, tempVars };
 }
 
+/** 把重定向 token（`2>/dev/null`、`> out`、`2>&1`）从参数里剔出来：它们是 shell 的，不是命令的。 */
+function splitRedirections(tokens: string[]): { args: string[]; redirects: string[] } {
+	const args: string[] = [];
+	const redirects: string[] = [];
+	for (let i = 0; i < tokens.length; i++) {
+		const match = REDIRECT.exec(tokens[i]);
+		if (!match) {
+			args.push(tokens[i]);
+			continue;
+		}
+		redirects.push(tokens[i]);
+		if (!match[1] && tokens[i + 1] !== undefined) redirects.push(tokens[++i]);
+	}
+	return { args, redirects };
+}
+
+/** `$D/x` 或 `$D`：同一条命令里能解析出字面量赋值就代入，解析不了原样返回。 */
+function resolveLiteral(token: string, vars: Map<string, string>): string {
+	if (!token.startsWith("$")) return token;
+	return resolveVar(token, vars) ?? expandLeadingVar(token, vars) ?? token;
+}
+
 /** `$D/profiles/x` → 用 `D=` 的字面量值展开前缀；解析不了返回 null。 */
 function expandLeadingVar(token: string, vars: Map<string, string>): string | null {
 	const match = /^\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))(.*)$/.exec(token);
@@ -851,7 +879,7 @@ function analyzeSegment(
 		}
 	}
 
-	if (command === "rm") return analyzeRm(args, cwd);
+	if (command === "rm") return analyzeRm(splitRedirections(args).args, cwd, vars, tempVars);
 	if (command === "git") return analyzeGit(args);
 	if (command === "find") return analyzeFind(args, cwd);
 	if (command === "chmod" || command === "chown" || command === "chgrp") return analyzePermissions(command, args);
@@ -929,6 +957,8 @@ export function planTrashRewrite(
 ): { command: string; targets: string[] } | null {
 	const split = splitCommands(command);
 	if (split.parts.length === 0) return null;
+	// 同一条命令里的字面量赋值（`D=/tmp/x; rm -rf $D/npm`）才代入；别的变量照旧交回人工。
+	const { literals: vars } = scanAssignments(command);
 
 	/** 单段 `rm -rf <安全目标…>` 才改写；别的段原样保留，cwd 逐段跟踪。 */
 	const rewritePart = (part: string, segmentCwd: string): { text: string; targets: string[] } | null => {
@@ -936,8 +966,11 @@ export function planTrashRewrite(
 		if (tokens.length < 2) return null;
 		if (basenameOf(tokens[0]).toLowerCase() !== "rm") return null;
 
+		// 重定向不是 rm 的参数：`rm -rf $D/npm 2>/dev/null` 以前把 2>/dev/null 当成了
+		// 第二个目标（还不安全字符），整条命令就落到人工确认里。
+		const { args: rawArgs, redirects } = splitRedirections(tokens.slice(1));
 		const targets: string[] = [];
-		for (const token of tokens.slice(1)) {
+		for (const token of rawArgs) {
 			if (token === "--") continue;
 			if (token.startsWith("-")) {
 				// 只接受 r/f/v 这类无值短选项；-t DIR、--target-directory 会改变语义
@@ -948,7 +981,8 @@ export function planTrashRewrite(
 		}
 		if (targets.length === 0) return null;
 
-		for (const target of targets) {
+		const resolved = targets.map((target) => resolveLiteral(target, vars));
+		for (const target of resolved) {
 			if (!TRASH_SAFE_TARGET.test(target)) return null;
 			if (isDangerousRoot(target)) return null;
 			const expanded = expandHome(target);
@@ -956,9 +990,10 @@ export function planTrashRewrite(
 			if (!isInsideCwd(abs, segmentCwd) && !isEphemeralPath(abs)) return null;
 			if (abs === resolve(segmentCwd)) return null; // 删 cwd 自己：交给人工
 		}
+		const tail = redirects.length > 0 ? " " + redirects.join(" ") : "";
 		return {
-			text: `mkdir -p '${trashDir}' && mv -- ${targets.join(" ")} '${trashDir}/'`,
-			targets,
+			text: `mkdir -p '${trashDir}' && mv -- ${resolved.join(" ")} '${trashDir}/'${tail}`,
+			targets: resolved,
 		};
 	};
 

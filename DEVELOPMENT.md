@@ -34,8 +34,20 @@ npm test          # = node --experimental-strip-types extensions/safety-gate/rul
 | `sed -i '' 's/x/y/' f`（macOS 空备份后缀）把脚本当路径 | 先剔除空串再取第 2 个位置参数 |
 | `D="$HOME/…"; cp "$D/a" "$D/b"` 报写入是变量 | 同一条命令内解析字面量赋值（`$HOME` 也展开），支持 `$VAR/后缀` 前缀展开 |
 
-结果（同一语料 2132 条）：静默放行 93.4%，改写为移走 28 条，仍然询问 4.9%。剔掉门禁测试
+再压掉三类 `rm` 噪音：
+
+| 问题 | 处理 |
+|---|---|
+| `rm -rf /tmp/x 2>/dev/null` 把 `2>/dev/null` 当成第二个目标（含 `>` 不是安全字符、还凑出「2 个独立目标」）→ critical 两次确认 | 重定向 token 从 rm 参数里剔除（`splitRedirections`）；改写后的 mv 命令把重定向保留在末尾 |
+| `D=/tmp/x; rm -rf $D/npm` 的 `$D` 不解析 → 「含通配符」critical | 同命令字面量赋值代入 rm 目标（`resolveLiteral`），`planTrashRewrite` 同样代入后改写 |
+| `TMPH=$(mktemp -d); …; rm -rf $TMPH` 被当通配符升级 critical | mktemp 变量视为一次性目录（和写路径的 `tempVars` 规则一致），直接放行 |
+
+结果（同上语料 2132 条）：静默放行 93.4%，改写为移走 28 条，仍然询问 4.9%。剔掉门禁测试
 命令后，真实工作命令 1664 条里只有 54 条（3.2%）会询问。
+
+latest 复跑（全量会话 15644 条去重 bash 命令，含改写免询问）：仍会询问 278 条（1.8%）；
+剩下的大头是 `~/.pi/eink` / 扩展文件的写入、`git reset --hard`、`python3 -c` 里带破坏性 API、
+以及无法核验的变量命令。
 
 剩下会问的基本都是真该问的：`sudo`、`git reset --hard`、写 `~/.pi/eink/*` 这类本机状态、
 出 cwd 的删除，以及少数无法核验的变量命令。

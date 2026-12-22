@@ -265,7 +265,29 @@ expect(planTrashRewrite("rm -rf /Users/dev/Downloads/old", CWD, T) === null, "cw
 	expect(planTrashRewrite("rm -rf --target-directory=/tmp dist", CWD, T) === null, "改变语义的 flag 不得改写", "not null");
 	expect(planTrashRewrite("rm -rf .", CWD, T) === null, "删 cwd 自身不得改写", "not null");
 	expect(planTrashRewrite("rm -rf $HOME/x", CWD, T) === null, "变量不得改写", "not null");
+
+	// 重定向不是 rm 的目标（`2>/dev/null` 曾被当成第二个目标 → 含通配 → 两次确认）
+	const withRedirect = planTrashRewrite("rm -rf /tmp/x 2>/dev/null", CWD, T);
+	expect(withRedirect !== null, "带重定向的临时目录应可改写", "null");
+	expect((withRedirect?.command ?? "").includes("mv -- /tmp/x '"), "改写目标应是 /tmp/x", String(withRedirect?.command));
+	expect((withRedirect?.command ?? "").includes("2>/dev/null"), "重定向应保留在改写后的命令末尾", String(withRedirect?.command));
+
+	// 同一条命令里的字面量赋值：`D=/tmp/x; rm -rf $D/npm` 目标可解析，不该被当成通配符
+	const withVar = planTrashRewrite("D=/tmp/piagent-verify; rm -rf $D/npm 2>/dev/null; echo hi", CWD, T);
+	expect(withVar !== null, "同命令字面量变量应可解析并改写", "null");
+	expect((withVar?.command ?? "").includes("mv -- /tmp/piagent-verify/npm '"),
+		"变量应代入成字面量路径", String(withVar?.command));
+	expect(withVar?.targets.join(" ") === "/tmp/piagent-verify/npm", "改写目标列表应只有解析后的路径",
+		JSON.stringify(withVar?.targets));
 }
+// mktemp -d 出来的目录：rm -rf $TMPH 是一次性内容，不拦
+allowed("mktemp 目录的删除", "TMPH=$(mktemp -d) && mkdir -p $TMPH/x && echo hi > $TMPH/x/a; rm -rf $TMPH");
+allowed("mktemp 目录带后缀", "TMP=$(mktemp -d); rm -rf $TMP/sub 2>/dev/null");
+
+// 分级：重定向 / 同命令变量不再升级成 critical（那些只需要一次确认或直接改写）
+severityIs("rm -rf + 2>/dev/null 不升级 critical", "rm -rf /tmp/x 2>/dev/null", "dangerous");
+severityIs("rm -rf + 同命令字面量变量不升级 critical",
+	"D=/tmp/piagent-verify; rm -rf $D/npm 2>/dev/null", "dangerous");
 
 // --- 清理废纸篓是例行维护：不拦、不计入风险升级；但门禁与凭据照样保护 -------
 allowed("清废纸篓（通配）", "rm -rf ~/.pi/eink/trash/*");

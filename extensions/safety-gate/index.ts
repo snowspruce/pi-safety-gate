@@ -10,10 +10,14 @@
  *   - bash 命中任一规则 → 有 UI 时弹确认，无 UI（-p / --mode json）时一律阻断
  *   - bash 仅因引号不闭合而未命中规则（unparsed）→ 只提示放行，不打断
  *     （rules 对残缺引号内的片段仍逐段检查，所以危险命令不会因此漏掉）
+ *   - pi-background-tasks 的 bg_run 也自己 spawn shell、不走 bash 工具 → 走同一套规则；
+ *     bg_run_pi_attested 会起可调用工具的子 Pi 进程、参数无法静态核验 → 一律确认
  *
  * pi 本身没有内置沙箱，这是进程内唯一的防线，不是安全边界。
  * 已知边界：无法解析任意脚本内容（`node -e '<代码>'` 检测不到）；
- * 变量间接执行（`R=rm; $R -rf /`）会走「变量命令」分支被拦，但更深的间接无法覆盖。
+ * 变量间接执行（`R=rm; $R -rf /`）会走「变量命令」分支被拦，但更深的间接无法覆盖；
+ * 人工在输入框直接敲的 `/bg` 斜杠命令与 `!` user bash 不经过 tool_call，本扩展看不到
+ * （pi 的 input 事件对斜杠命令不触发，没有扩展层的拦截点）。
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";

@@ -433,8 +433,27 @@ export default function (pi: ExtensionAPI) {
 			const command = event.input.command as string;
 			if (typeof command !== "string") return undefined;
 
+			// bash 收到 bg_run 的参数：pi 会忽略这些字段在前台执行，直接给出正确指引。
+			if (event.toolName === "bash") {
+				const leaked = ["isAgent", "timeoutSeconds", "name"].filter((key) => key in event.input);
+				if (leaked.length > 0) {
+					return {
+						block: true,
+						reason: `bash 不接受 ${leaked.join("/")}（那是 bg_run 的参数）；常驻进程/长命令请改用 bg_run 工具启动`,
+					};
+				}
+			}
+
 			const finding = analyzeCommand(command, cwd);
 			if (!finding) return undefined;
+
+			// 常驻进程只有 bg_run 才是正确用法：bg_run 放行，bash 直接阻断并指向 bg_run。
+			if (finding.kind === "long-running-command") {
+				if (event.toolName === "bg_run") return undefined;
+				logGate(`long-running-block :: ${command}`);
+				if (ctx.hasUI) ctx.ui.notify(`safety-gate: ${finding.reason}`, "warning");
+				return { block: true, reason: finding.reason };
+			}
 
 			// unparsed 只是引号不闭合（解析器限制），不是风险信号；
 			// 可解析的片段已逐段查过，没命中就不该拦。

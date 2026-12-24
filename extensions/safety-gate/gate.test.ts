@@ -75,6 +75,15 @@ expect(r6 === undefined, "无关工具应放行", JSON.stringify(r6));
 	expect(confirms === 0, "安全复合命令不应弹确认", String(confirms));
 }
 
+// 前台常驻命令：bash 直接阻断并指向 bg_run；bg_run 本身放行
+const r7 = await call("bash", { command: "python3 scripts/native_fixture.py --state-file /tmp/x.json" });
+expect(r7?.block === true && /bg_run/.test(String(r7?.reason)), "bash 前台常驻命令应阻断并提示用 bg_run", JSON.stringify(r7));
+const r8 = await call("bg_run", { name: "fixture", command: "python3 scripts/native_fixture.py --state-file /tmp/x.json", isAgent: false });
+expect(r8 === undefined, "bg_run 常驻命令应放行", JSON.stringify(r8));
+// 把 bg_run 的参数误传给 bash：直接阻断并指向 bg_run（2026-12-24 挂死 1h18m 的根因）
+const r9 = await call("bash", { command: "npm run build", isAgent: false, name: "x", timeoutSeconds: 60 });
+expect(r9?.block === true && /bg_run/.test(String(r9?.reason)), "bash 带 bg_run 参数应阻断并提示", JSON.stringify(r9));
+
 console.log(`通过 ${passed}，失败 ${failures.length}`);
 if (failures.length > 0) {
 	for (const f of failures) console.log(`  ✗ ${f}`);

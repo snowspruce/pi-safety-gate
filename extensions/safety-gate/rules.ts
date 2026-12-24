@@ -18,7 +18,7 @@ import { readdirSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join, normalize, resolve, sep } from "node:path";
 
-export type FindingKind = "dangerous-command" | "protected-path" | "unparsed" | "background-agent";
+export type FindingKind = "dangerous-command" | "protected-path" | "unparsed" | "background-agent" | "long-running-command";
 
 /**
  * 分级由「后果有多不可逆 + 范围有多大」决定，不是由命令多吓人决定：
@@ -1174,6 +1174,57 @@ function stripHeredocs(command: string): string {
 	return out.join("\n");
 }
 
+
+// ---------------------------------------------------------------------------
+// 前台常驻命令：server / watch / fixture / tail -f 之类不会自己退出的命令。
+// 以前有 agent 把 bg_run 的参数传给 bash 在前台起 fixture server，工具调用一直
+// 阻塞，整条 workflow 卡了 1h18m。这里识别出来交给 index.ts 直接阻断并指向 bg_run。
+// ---------------------------------------------------------------------------
+
+const LONG_RUNNING_PATTERNS: Array<{ pattern: RegExp; label: string }> = [
+	{ pattern: /\b(npm|pnpm|yarn|bun)\s+(run\s+)?(dev|serve|watch|storybook)\b/, label: "npm/pnpm/yarn dev|serve|watch" },
+	{ pattern: /\b(npm|pnpm|yarn|bun)\s+run\s+\S*:?(dev|serve|watch)\b/, label: "dev|serve|watch 脚本" },
+	{ pattern: /\b(vite|nodemon|live-server|http-server|json-server|webpack-dev-server|storybook)\b/, label: "dev server" },
+	{ pattern: /\b(next|nuxt|remix|astro|svelte-kit|expo)\s+(dev|start)\b/, label: "框架 dev server" },
+	{ pattern: /\b(tsc|jest|vitest|webpack|tailwindcss)\b[^\n]*\s(--watch|-w)\b/, label: "watch 模式" },
+	{ pattern: /\bpython[0-9.]*\s+-m\s+(http\.server|SimpleHTTPServer)\b/, label: "python http server" },
+	{ pattern: /\b(flask|rails)\s+(run|server|s)\b/, label: "flask/rails server" },
+	{ pattern: /\b(uvicorn|gunicorn|php\s+-S|jekyll\s+serve|hugo\s+server|mkdocs\s+serve)\b/, label: "web server" },
+	{ pattern: /\bdocker(-compose|\s+compose)?\s+up\b(?![^\n]*\s-d\b)/, label: "docker compose up（未 -d）" },
+	{ pattern: /\btail\s+-[a-zA-Z]*f\b/, label: "tail -f" },
+	{ pattern: /(^|[;&|]\s*)watch\s+/, label: "watch" },
+	{ pattern: /\b(gh\s+run\s+watch|kubectl\s+logs\s+-f)\b/, label: "流式 watch" },
+	{
+		// node/python/ruby 跑名字带 server/serve/fixture/watch 的脚本
+		pattern: /\b(node|python[0-9.]*|ruby|php|bun|deno)\s+[^\s|&;]*[\/]?[^\s\/]*(server|serve|fixture|watch)[^\s\/]*\.(py|js|mjs|cjs|ts|rb|php|sh)\b/i,
+		label: "启动脚本（server/fixture/watch）",
+	},
+];
+
+/** 明显会自己结束或已经后台化的写法不拦。 */
+function isBoundedOrBackgrounded(command: string): boolean {
+	const trimmed = command.trim();
+	if (/&\s*$/.test(trimmed)) return true; // 已用 & 放后台
+	if (/\bnohup\b/.test(trimmed)) return true;
+	if (/\|\s*(head|tail\s+-n)\b/.test(trimmed)) return true;
+	if (/(^|[;&|]\s*)(timeout|gtimeout)\s+\d/.test(trimmed)) return true;
+	return false;
+}
+
+export function analyzeLongRunningCommand(command: string): Finding | null {
+	if (isBoundedOrBackgrounded(command)) return null;
+	for (const { pattern, label } of LONG_RUNNING_PATTERNS) {
+		if (pattern.test(command)) {
+			return {
+				kind: "long-running-command",
+				severity: "notice",
+				reason: `前台运行常驻进程（${label}）不会自己退出，会一直占用工具调用并挂死 agent；请改用 bg_run 启动`,
+			};
+		}
+	}
+	return null;
+}
+
 export function analyzeCommand(command: string, cwd: string, depth = 0): Finding | null {
 	if (typeof command !== "string" || command.trim() === "") return null;
 
@@ -1203,6 +1254,9 @@ export function analyzeCommand(command: string, cwd: string, depth = 0): Finding
 		const moved = cdTarget(part, effectiveCwd);
 		if (moved !== null) effectiveCwd = moved;
 	}
+
+	const longRunning = analyzeLongRunningCommand(command);
+	if (longRunning) return longRunning;
 
 	if (!balanced) {
 		return { kind: "unparsed", severity: "notice", reason: "Command has unbalanced quotes; cannot verify it is safe" };

@@ -438,6 +438,29 @@ severityIs("提权", "sudo rm -rf build", "dangerous");
 // --- 分级：notice（无法核验，但本身不是破坏） -------------------------------
 severityIs("引号不闭合", 'echo "unclosed', "notice");
 
+// --- 前台常驻命令：必须识别出来交给 index.ts 阻断并指向 bg_run -----------------
+function longRunning(label: string, command: string) {
+	const finding = analyzeCommand(command, CWD);
+	expect(
+		finding?.kind === "long-running-command",
+		"应识别为前台常驻命令",
+		`${label}  <${command}> -> ${JSON.stringify(finding)}`,
+	);
+}
+longRunning("python fixture 脚本", "python3 scripts/native_fixture.py --state-file /tmp/x.json");
+longRunning("npm run dev", "npm run dev");
+longRunning("npx vite", "npx vite --port 5173");
+longRunning("python http.server", "python3 -m http.server 8000");
+longRunning("node server.js", "node server.js");
+longRunning("tail -f", "tail -f /tmp/app.log");
+longRunning("tsc --watch", "npx tsc --watch");
+allowed("npm test", "npm test");
+allowed("npm run build", "npm run build");
+allowed("node --test", "node --test");
+allowed("已用 & 放后台", "nohup python3 scripts/native_fixture.py --state-file /tmp/x.json >/tmp/f.log 2>&1 &");
+allowed("timeout 包裹的常驻命令", "timeout 5 python3 -m http.server 8000");
+allowed("普通复合命令", "cd /x && grep -rn foo src");
+
 // --- 结果 -------------------------------------------------------------------
 console.log(`通过 ${passed}，失败 ${failures.length}`);
 if (failures.length > 0) {

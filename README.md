@@ -16,6 +16,10 @@ pi 扩展：在 `tool_call` 上拦截危险 bash 命令与受保护路径写入�
 | `dangerous` | 语义明确的破坏：强推、`reset --hard`、提权、写裸设备、脚本落地再执行、管道进 shell、内联破坏性代码 | 一次确认；能改写成移入废纸篓则不打扰 |
 | `notice` | 只是无法核验（引号不闭合） | 只通知，不拦 |
 | `protected-path` | `write`/`edit` 写受保护路径 | 直接阻断，无确认框 |
+| `long-running-command` | 前台运行常驻进程（`npm run dev`、`vite`、`python -m http.server`、`python3 … fixture.py`、`node server.js`、`tail -f`、`tsc --watch`、`docker compose up` 未 `-d` 等） | `bash` 直接阻断并提示改用 `bg_run`；`bg_run` 本身放行；已 `&` 后台化或 `timeout` 包裹的不拦 |
+
+另外，`bash` 调用里出现 `bg_run` 的参数（`isAgent` / `timeoutSeconds` / `name`）时直接阻断并提示改用 `bg_run`——
+pi 会忽略这些多出来的字段在前台执行，曾把子 agent 挂死 1h18m。
 
 ---
 

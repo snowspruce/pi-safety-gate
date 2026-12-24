@@ -83,3 +83,9 @@ package 不会被已在运行的会话的 `/reload` 纳入（实测同一个 ses
 - 本扩展：`yolo` 不再无条件放行——pi 凭据写入（`isCredentialTarget`）与 `gate-policy.json` 的 `deny`/`denyPaths` 在 yolo 下仍阻断；`disableYolo: true` 会让 yolo 退化为 standard；其余全部放行并写 `yolo-allow` 日志。
 - 策略文件路径可用 `PI_SAFETY_GATE_POLICY` 覆盖（测试用临时文件）。
 - 测试：`gate.test.ts` 增加 yolo 仍拦凭据写入 / deny / denyPaths、disableYolo 退化等断言。
+
+## 对齐 Claude Code 规则语义（2026-12-24 深夜）
+
+- `allow` 规则（`gate-policy.json`）新增排除：`finding.rm` 一律不由 allow 核准（危险 rm 不被 allow 放行；cwd 内安全 rm 仍由废纸篓改写接管）。
+- `yolo` 下规则层仍评估：`critical` 级别命令中止（`rm -rf /`、通配/越界删除、磁盘破坏等），`dangerous` 级别（如 `git push --force`）放行并留痕；凭据写入与 `deny`/`denyPaths` 照旧硬阻断。
+- 测试：`gate.test.ts` 增加 yolo 阻断 critical、allow 不放行 rm（改写与越界 rm 两例）。

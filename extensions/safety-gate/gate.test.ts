@@ -105,7 +105,9 @@ expect(r9?.block === true && /bg_run/.test(String(r9?.reason)), "bash 带 bg_run
 
 	// yolo：全部放行，只留痕
 	setMode("yolo");
-	expect((await callWith(approveUi(), "bash", { command: "rm -rf /" })) === undefined, "yolo 应放行危险命令", "");
+	const yCrit = await callWith(approveUi(), "bash", { command: "rm -rf /" });
+	expect(yCrit?.block === true && /critical/i.test(String(yCrit?.reason)), "yolo 仍应阻断 critical（rm -rf /）", JSON.stringify(yCrit));
+	expect((await callWith(approveUi(), "bash", { command: "git push --force origin main" })) === undefined, "yolo 应放行 dangerous 级别命令（git push --force）", "");
 	expect((await callWith(approveUi(), "bash", { command: "python3 scripts/native_fixture.py" })) === undefined, "yolo 应放行常驻命令", "");
 	expect((await callWith(approveUi(), "write", { path: ".env" })) === undefined, "yolo 应放行普通受保护路径写入(.env)", "");
 	const yCred = await callWith(approveUi(), "write", { path: "~/.pi/agent/auth.json" });
@@ -204,7 +206,7 @@ expect(r9?.block === true && /bg_run/.test(String(r9?.reason)), "bash 带 bg_run
 	expect(d1?.block === true && /deny rule/.test(String(d1?.reason)), "yolo 下 deny 规则仍应阻断", JSON.stringify(d1));
 	const d2 = await call("write", { path: "~/.ssh/id_rsa" });
 	expect(d2?.block === true && /deny rule/.test(String(d2?.reason)), "yolo 下 denyPaths 仍应阻断", JSON.stringify(d2));
-	expect((await call("bash", { command: "rm -rf /" })) === undefined, "yolo 下非 deny 的危险命令应放行", "");
+	expect((await call("bash", { command: "git push origin main" })) === undefined, "yolo 下非 deny 的普通命令应放行", "");
 
 	// disableYolo：策略禁用 yolo 时按 standard 处理
 	writeFileSync(process.env.PI_SAFETY_GATE_POLICY, JSON.stringify({ disableYolo: true }));
@@ -215,6 +217,31 @@ expect(r9?.block === true && /bg_run/.test(String(r9?.reason)), "bash 带 bg_run
 	if (prevEnv === undefined) delete process.env.PI_SAFETY_GATE_MODE; else process.env.PI_SAFETY_GATE_MODE = prevEnv;
 	if (prevCfg === undefined) delete process.env.PI_SAFETY_GATE_CONFIG; else process.env.PI_SAFETY_GATE_CONFIG = prevCfg;
 	if (prevPolicy === undefined) delete process.env.PI_SAFETY_GATE_POLICY; else process.env.PI_SAFETY_GATE_POLICY = prevPolicy;
+	rmSync(dir, { recursive: true, force: true });
+}
+
+// --- allow 规则不放行 rm（危险 rm 不被 allow 核准；安全 rm 仍走废纸篓改写） ---
+{
+	const prevPolicy = process.env.PI_SAFETY_GATE_POLICY;
+	const prevMode = process.env.PI_SAFETY_GATE_MODE;
+	const dir = mkdtempSync(join(tmpdir(), "gate-allow-"));
+	process.env.PI_SAFETY_GATE_POLICY = join(dir, "gate-policy.json");
+	process.env.PI_SAFETY_GATE_MODE = "standard";
+	const { writeFileSync } = await import("node:fs");
+	writeFileSync(process.env.PI_SAFETY_GATE_POLICY, JSON.stringify({ allow: [{ commandRe: "^rm\\b" }] }));
+	let confirms = 0;
+	const ui = { hasUI: true, cwd: CWD, ui: { notify() {}, confirm: async () => { confirms++; return false; } } };
+	const input = { command: "rm -rf dist" };
+	const res = await callWith(ui, "bash", input);
+	expect(res === undefined, "allow 命中 rm 不应直接放行（应由废纸篓改写接管）", JSON.stringify(res));
+	expect(input.command.includes("mv --"), "rm 仍应被改写为废纸篓", input.command);
+	// 不可改写的 rm（越界/通配）即使 allow 命中也不能放行
+	const wild = { command: "rm -rf ../other-project" };
+	const wildRes = await callWith(ui, "bash", wild);
+	expect(wildRes?.block === true, "allow 命中也不能放行危险的越界 rm", JSON.stringify(wildRes));
+
+	if (prevPolicy === undefined) delete process.env.PI_SAFETY_GATE_POLICY; else process.env.PI_SAFETY_GATE_POLICY = prevPolicy;
+	if (prevMode === undefined) delete process.env.PI_SAFETY_GATE_MODE; else process.env.PI_SAFETY_GATE_MODE = prevMode;
 	rmSync(dir, { recursive: true, force: true });
 }
 

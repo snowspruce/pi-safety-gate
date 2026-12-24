@@ -29,7 +29,7 @@ pi 会忽略这些多出来的字段在前台执行，曾把子 agent 挂死 1h1
 |---|---|---|
 | `standard`（默认） | 危险命令弹确认（终端或 Kindle，无 UI 一律阻断）；`critical` 两次确认；cwd 内 `rm` 自动改写废纸篓后放行（无 UI 也放行）；凭据写入硬阻断 | 日常交互 |
 | `strict` | 全部命中规则一律阻断，不弹确认、不改写 | CI / 无人值守 / 敏感项目 |
-| `yolo` | 跳过确认与拦截并写 `gate.log`；**仍保留两条硬阻断**：pi 凭据写入（`auth.json`/eink token）、`gate-policy.json` 的 `deny` / `denyPaths` 显式规则 | 明确要放开时的自动化/临时作业 |
+| `yolo` | 跳过确认，但**规则层仍评估**：仍阻断 ① pi 凭据写入（`auth.json`/eink token）② `gate-policy.json` 的 `deny` / `denyPaths` 显式规则 ③ `critical` 级别操作（`rm -rf /`、通配/越界删除、磁盘破坏、系统目录 chmod 等）；其余（含 `dangerous` 如 `git push --force`）放行并写 `gate.log` | 明确要放开时的自动化/临时作业 |
 
 切换方式：
 - 快捷键：`shift+tab` 循环 `standard → strict → yolo → standard`（需要把 Pi 内置的 `app.thinking.cycle` 挪开，见下）
@@ -99,7 +99,7 @@ mkdir -p '~/.pi/eink/trash/<timestamp>' && mv -- dist '~/.pi/eink/trash/<timesta
 }
 ```
 
-- 只对 `dangerous` 生效；`critical` 与受保护路径永不自动放行
+- 只对 `dangerous` 生效；`critical`、受保护路径、以及**所有 `rm` 类 finding** 永不自动放行（危险 rm 不会被 allow 规则核准；cwd 内安全 rm 由废纸篓改写接管）
 - `allowUntil` 过期后整个文件失效，忘了撤也不会永久敞开
 - 每次放行写一行到 `~/.pi/eink/gate.log`，回来可逐条核对
 - 文件缺失或 JSON 损坏等同于不存在，不静默放行

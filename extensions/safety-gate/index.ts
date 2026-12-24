@@ -191,7 +191,9 @@ function denyPathHit(path: string, policy: GatePolicyFile): string | null {
 }
 
 function policyHit(command: string, finding: Finding): string | null {
-	if (finding.kind === "protected-path" || finding.severity === "critical") return null;
+	// critical / 受保护路径永不自动放行；rm 也不由 allow 规则核准
+	// （对齐 Claude Code：危险 rm 不会被 Bash/Bash(*) 规则放行，安全 rm 走废纸篓改写）
+	if (finding.kind === "protected-path" || finding.severity === "critical" || finding.rm) return null;
 	const policy = loadGatePolicy();
 	if (policyExpired(policy)) return null; // 过期就整体失效
 	return matchPatterns(policy.allow, command);
@@ -633,8 +635,13 @@ export default function (pi: ExtensionAPI) {
 				return { block: true, reason: `Blocked (credentials): ${finding.reason}` };
 			}
 
-			// yolo：除上面两条例外，其余全部放行，只留痕
+			// yolo：跳过确认，但规则层仍评估——灾难性（critical）操作仍阻断，
+			// 其余（含 dangerous 如 git push --force）放行并留痕
 			if (mode === "yolo") {
+				if (finding?.severity === "critical") {
+					logGate(`yolo-critical-block :: ${command}`);
+					return { block: true, reason: `Blocked in yolo: critical severity operation (${finding.reason})` };
+				}
 				logGate(`yolo-allow ${event.toolName} :: ${command.slice(0, 300)}`);
 				return undefined;
 			}

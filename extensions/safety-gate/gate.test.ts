@@ -3,7 +3,11 @@
  * bg_run 自己 spawn shell、不走 bash 工具，必须和 bash 走同一套规则；
  * 启动子 Pi 的 bg_run_pi_attested 无 UI 一律阻断。
  */
-import gate from "./index.ts";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import gate, { currentMode } from "./index.ts";
 
 const handlers: Record<string, (event: any, ctx: any) => Promise<any>> = {};
 gate({ on: (event: string, handler: any) => { handlers[event] = handler; } } as any);
@@ -122,6 +126,60 @@ expect(r9?.block === true && /bg_run/.test(String(r9?.reason)), "bash 带 bg_run
 	expect(st3 === undefined && st3Input.command.includes("mv --"), "standard 无 UI rm 应改写废纸篓放行", JSON.stringify(st3) + " / " + st3Input.command);
 
 	if (prevEnv === undefined) delete process.env.PI_SAFETY_GATE_MODE; else process.env.PI_SAFETY_GATE_MODE = prevEnv;
+}
+
+// --- shift+tab 循环切换 + 输入框下方 widget ---
+{
+	const prevEnv = process.env.PI_SAFETY_GATE_MODE;
+	const prevCfg = process.env.PI_SAFETY_GATE_CONFIG;
+	const cfgDir = mkdtempSync(join(tmpdir(), "gate-mode-"));
+	process.env.PI_SAFETY_GATE_CONFIG = join(cfgDir, "gate-config.json");
+	delete process.env.PI_SAFETY_GATE_MODE;
+
+	const events: Record<string, any> = {};
+	const commands: Record<string, any> = {};
+	gate({
+		on: (event: string, handler: any) => { events[event] = handler; },
+		registerShortcut: (key: string, opts: any) => { events[`shortcut:${key}`] = opts; },
+		registerCommand: (name: string, opts: any) => { commands[name] = opts; },
+	} as any);
+
+	let widgetKey: string | undefined;
+	let widgetLines: any;
+	let widgetOpts: any;
+	const notified: string[] = [];
+	const ui = {
+		hasUI: true, cwd: CWD,
+		ui: {
+			theme: { fg: (_c: string, text: string) => text },
+			setWidget: (key: string, content: any, opts: any) => { widgetKey = key; widgetLines = content; widgetOpts = opts; },
+			notify: (m: string) => { notified.push(m); },
+			confirm: async () => false,
+		},
+	};
+
+	await events.session_start({}, ui);
+	expect(widgetKey === "safety-gate-mode" && widgetOpts?.placement === "belowEditor", "session_start 应在输入框下方显示 widget", JSON.stringify({ widgetKey, widgetOpts }));
+	expect(String(widgetLines?.[0] ?? "").includes("standard"), "widget 应显示 standard", JSON.stringify(widgetLines));
+
+	const shortcut = events["shortcut:shift+tab"];
+	expect(typeof shortcut?.handler === "function", "应注册 shift+tab 快捷键", typeof shortcut?.handler);
+	await shortcut.handler(ui);
+	expect(currentMode() === "strict", "shift+tab: standard → strict", currentMode());
+	await shortcut.handler(ui);
+	expect(currentMode() === "yolo", "shift+tab: strict → yolo", currentMode());
+	expect(String(widgetLines?.[0] ?? "").includes("yolo"), "widget 应更新为 yolo", JSON.stringify(widgetLines));
+	await shortcut.handler(ui);
+	expect(currentMode() === "standard", "shift+tab: yolo → standard", currentMode());
+
+	await commands.gate.handler("yolo", ui);
+	expect(currentMode() === "yolo", "/gate yolo 应生效", currentMode());
+	await commands.gate.handler("bogus", ui);
+	expect(currentMode() === "yolo", "非法参数不应改变模式", currentMode());
+
+	if (prevEnv === undefined) delete process.env.PI_SAFETY_GATE_MODE; else process.env.PI_SAFETY_GATE_MODE = prevEnv;
+	if (prevCfg === undefined) delete process.env.PI_SAFETY_GATE_CONFIG; else process.env.PI_SAFETY_GATE_CONFIG = prevCfg;
+	rmSync(cfgDir, { recursive: true, force: true });
 }
 
 console.log(`通过 ${passed}，失败 ${failures.length}`);

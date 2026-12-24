@@ -32,9 +32,24 @@ pi 会忽略这些多出来的字段在前台执行，曾把子 agent 挂死 1h1
 | `yolo` | 全部放行，只在 `gate.log` 留痕（对应 Claude Code 的 `bypassPermissions`） | 明确要放开时的自动化/临时作业 |
 
 切换方式：
+- 快捷键：`shift+tab` 循环 `standard → strict → yolo → standard`（需要把 Pi 内置的 `app.thinking.cycle` 挪开，见下）
 - 斜杠命令：`/gate`（查看当前模式）、`/gate standard | strict | yolo`（写 `~/.pi/eink/gate-config.json` 并对当前进程生效）
 - 环境变量：`PI_SAFETY_GATE_MODE=standard|strict|yolo`（优先级最高，例如 `PI_SAFETY_GATE_MODE=yolo pi -p ...`）
 - 优先级：环境变量 > `gate-config.json` > `standard`
+- 配置文件路径可用 `PI_SAFETY_GATE_CONFIG` 覆盖
+
+模式会显示在输入框下方：`🛡 safety-gate: standard（危险命令弹确认） · shift+tab 切换 /gate 指定`。
+
+由于 Pi 把 `shift+tab` 默认绑给 `app.thinking.cycle` 且禁止扩展覆盖内置键，要在 `~/.pi/agent/keybindings.json` 把 thinking 循环挪走：
+
+```json
+{
+  "$schema": "https://pi.dev/schemas/keybindings.schema.json",
+  "app.thinking.cycle": "alt+t"
+}
+```
+
+改完 `/reload`（或重启 Pi）生效；不挪开时 Pi 会警告 `Extension shortcut 'shift+tab' conflicts with built-in shortcut. Skipping.`。
 
 注意：`/gate` 只影响本扩展能看到的工具调用；`yolo` 连凭据写入与受保护路径都放行，会写 `gate.log` 的 `yolo-allow` 记录。
 

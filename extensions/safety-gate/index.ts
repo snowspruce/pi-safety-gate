@@ -52,7 +52,9 @@ const POLICY_FILE = join(EINK_DIR, "gate-policy.json");
  */
 export type GateMode = "standard" | "strict" | "yolo";
 const GATE_MODES: GateMode[] = ["standard", "strict", "yolo"];
-const GATE_CONFIG = join(EINK_DIR, "gate-config.json");
+function gateConfigPath(): string {
+	return process.env.PI_SAFETY_GATE_CONFIG || join(EINK_DIR, "gate-config.json");
+}
 
 function parseMode(value: unknown): GateMode | null {
 	if (typeof value !== "string") return null;
@@ -64,7 +66,7 @@ export function currentMode(): GateMode {
 	const fromEnv = parseMode(process.env.PI_SAFETY_GATE_MODE);
 	if (fromEnv) return fromEnv;
 	try {
-		const config = JSON.parse(readFileSync(GATE_CONFIG, "utf8")) as { mode?: unknown };
+		const config = JSON.parse(readFileSync(gateConfigPath(), "utf8")) as { mode?: unknown };
 		const fromFile = parseMode(config?.mode);
 		if (fromFile) return fromFile;
 	} catch {
@@ -76,7 +78,7 @@ export function currentMode(): GateMode {
 function writeMode(mode: GateMode): void {
 	try {
 		mkdirSync(EINK_DIR, { recursive: true });
-		writeJsonAtomic(GATE_CONFIG, { mode });
+		writeJsonAtomic(gateConfigPath(), { mode });
 	} catch {
 		// 写不进去就只对当前进程生效
 	}
@@ -446,15 +448,55 @@ function kindleReason(finding: Finding, pass: number, total: number): string {
 	return `${prefix}${finding.reason}｜${shown}${rest > 0 ? `；…另 ${rest} 个` : ""}`;
 }
 
+
+const MODE_WIDGET_KEY = "safety-gate-mode";
+
+interface ModeUiCtx {
+	ui?: {
+		theme?: { fg?: (color: string, text: string) => string };
+		setWidget?: (key: string, content: unknown, options?: { placement?: string }) => void;
+		notify?: (message: string, level?: string) => void;
+	};
+}
+
+function modeLabel(mode: GateMode): string {
+	if (mode === "strict") return "strict（全部阻断，不弹确认）";
+	if (mode === "yolo") return "yolo（全部放行，仅留痕）";
+	return "standard（危险命令弹确认）";
+}
+
+/** 把当前模式显示在输入框下方（belowEditor widget）。 */
+function refreshModeWidget(ctx: ModeUiCtx | undefined): void {
+	const ui = ctx?.ui;
+	if (typeof ui?.setWidget !== "function") return;
+	const mode = currentMode();
+	const color = mode === "yolo" ? "error" : mode === "strict" ? "warning" : "dim";
+	const paint = typeof ui.theme?.fg === "function" ? (text: string) => ui.theme!.fg!(color, text) : (text: string) => text;
+	const line = `${paint(`🛡 safety-gate: ${modeLabel(mode)}`)} ${paint("· shift+tab 切换 /gate 指定")}`;
+	try {
+		ui.setWidget(MODE_WIDGET_KEY, [line], { placement: "belowEditor" });
+	} catch {
+		// 非 TUI 模式（-p / json）忽略
+	}
+}
+
+/** shift+tab：standard → strict → yolo → standard。 */
+function cycleMode(): GateMode {
+	const order: GateMode[] = ["standard", "strict", "yolo"];
+	const current = currentMode();
+	return order[(order.indexOf(current) + 1) % order.length];
+}
+
 export default function (pi: ExtensionAPI) {
 	if (typeof (pi as { registerCommand?: unknown }).registerCommand === "function") {
 		pi.registerCommand("gate", {
 			description: "查看或切换 safety-gate 模式：/gate [standard|strict|yolo]",
-			handler: async (args: string, cmdCtx: { ui?: { notify?: (msg: string, level?: string) => void } }) => {
+			handler: async (args: string, cmdCtx: ModeUiCtx & { ui?: { notify?: (msg: string, level?: string) => void } }) => {
 				const arg = String(args ?? "").trim().toLowerCase();
 				const notify = cmdCtx?.ui?.notify?.bind(cmdCtx.ui);
 				if (!arg) {
 					notify?.(`safety-gate 当前模式：${currentMode()}（可选 /gate standard | strict | yolo）`, "info");
+					refreshModeWidget(cmdCtx);
 					return;
 				}
 				const mode = parseMode(arg);
@@ -464,14 +506,29 @@ export default function (pi: ExtensionAPI) {
 				}
 				writeMode(mode);
 				logGate(`mode -> ${mode}`);
-				notify?.(`safety-gate 模式切换为：${mode}`, "info");
+				notify?.(`safety-gate 模式切换为：${modeLabel(mode)}`, "info");
+				refreshModeWidget(cmdCtx);
 			},
 		});
 	}
 
-	pi.on("session_start", async () => {
+	if (typeof (pi as { registerShortcut?: unknown }).registerShortcut === "function") {
+		pi.registerShortcut("shift+tab", {
+			description: "切换 safety-gate 模式（standard → strict → yolo）",
+			handler: async (ctx: ModeUiCtx) => {
+				const mode = cycleMode();
+				writeMode(mode);
+				logGate(`mode -> ${mode} (shift+tab)`);
+				ctx?.ui?.notify?.(`safety-gate 模式：${modeLabel(mode)}`, mode === "yolo" ? "warning" : "info");
+				refreshModeWidget(ctx);
+			},
+		});
+	}
+
+	pi.on("session_start", async (_event, ctx) => {
 		pruneTrash();
 		rotateGateLog();
+		refreshModeWidget(ctx as unknown as ModeUiCtx);
 	});
 
 	pi.on("tool_call", async (event, ctx) => {

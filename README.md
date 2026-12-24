@@ -16,7 +16,8 @@ pi 扩展：在 `tool_call` 上拦截危险 bash 命令与受保护路径写入�
 | `dangerous` | 语义明确的破坏：强推、`reset --hard`、提权、写裸设备、脚本落地再执行、管道进 shell、内联破坏性代码 | 一次确认；能改写成移入废纸篓则不打扰 |
 | `notice` | 只是无法核验（引号不闭合） | 只通知，不拦 |
 | `protected-path` | `write`/`edit` 写受保护路径 | 直接阻断，无确认框 |
-| `long-running-command` | 前台运行常驻进程（`npm run dev`、`vite`、`python -m http.server`、`python3 … fixture.py`、`node server.js`、`tail -f`、`tsc --watch`、`docker compose up` 未 `-d` 等） | standard：有 UI 弹确认（提示优先 `bg_run`），无 UI 直接阻断；strict：一律阻断；`bg_run` 本身放行；已 `&` 后台化或 `timeout` 包裹的不拦 |
+| `long-running-command` | 前台运行常驻进程（`npm run dev`、`vite`（排除 `vite build/preview`）、`python -m http.server`、`python3 [-u] … fixture.py`、`node [--watch] server.js`、`tail -f/--follow`、`tsc --watch`、`docker compose up` 未 `-d/--detach` 等，按 segment token 判定不误伤 `cat vite.config.ts`） | standard：有 UI 弹确认（提示优先 `bg_run`），无 UI 直接阻断；strict：一律阻断；`bg_run` 本身放行；已 `&` 后台化或 `timeout` 包裹的不拦 |
+| `informational` | 只是提示（如 `git branch -D`） | standard 提示放行；strict 阻断；yolo 放行 |
 
 另外，`bash` 调用里出现 `bg_run` 的参数（`isAgent` / `timeoutSeconds` / `name`）时直接阻断并提示改用 `bg_run`——
 pi 会忽略这些多出来的字段在前台执行，曾把子 agent 挂死 1h18m。
@@ -27,9 +28,9 @@ pi 会忽略这些多出来的字段在前台执行，曾把子 agent 挂死 1h1
 
 | 模式 | 行为 | 适用 |
 |---|---|---|
-| `standard`（默认） | 危险命令弹确认（终端或 Kindle，无 UI 一律阻断）；`critical` 两次确认；cwd 内 `rm` 自动改写废纸篓后放行（无 UI 也放行）；凭据写入硬阻断 | 日常交互 |
+| `standard`（默认） | 危险命令弹确认（终端或 Kindle；**无 UI 时无法确认的命中一律阻断**，但废纸篓改写/预授权/notice/git branch -D 等安全路径仍放行；`unparsed` 在无 UI 下 fail-closed 阻断）；`critical` 两次确认；cwd 内 `rm` 自动改写废纸篓后放行；凭据/受保护根/门禁自身文件写入硬阻断 | 日常交互 |
 | `strict` | 全部命中规则一律阻断，不弹确认、不改写 | CI / 无人值守 / 敏感项目 |
-| `yolo` | 跳过确认，但**规则层仍评估**：仍阻断 ① pi 凭据写入（`auth.json`/eink token）② `gate-policy.json` 的 `deny` / `denyPaths` 显式规则 ③ `critical` 级别操作（`rm -rf /`、通配/越界删除、磁盘破坏、系统目录 chmod 等）；其余（含 `dangerous` 如 `git push --force`）放行并写 `gate.log` | 明确要放开时的自动化/临时作业 |
+| `yolo` | 跳过确认，但**规则层仍评估**：仍阻断 ① pi 凭据写入（`auth.json`/eink token/门禁自身状态文件）② `gate-policy.json` 的 `deny` / `denyPaths` 显式规则 ③ `critical` 级别操作（`rm -rf /`、通配/越界删除、磁盘破坏 `dd`/`mkfs`、系统目录 `chmod`、`sudo rm -rf /`、删 `~/.pi/agent` 等受保护根）；其余（含 `dangerous` 如 `git push --force`）放行并写 `gate.log`。yolo 不做废纸篓改写（rm 按原样执行） | 明确要放开时的自动化/临时作业 |
 
 切换方式：
 - 快捷键：`shift+tab` 循环 `standard → strict → yolo → standard`（需要把 Pi 内置的 `app.thinking.cycle` 挪开，见下）
@@ -53,7 +54,7 @@ pi 会忽略这些多出来的字段在前台执行，曾把子 agent 挂死 1h1
 
 注意：`/gate` 只影响本扩展能看到的工具调用；`yolo` 下除凭据写入与显式 deny 规则外全部放行（含受保护路径如 `.env`、`git push --force` 等），并写 `gate.log` 的 `yolo-allow` 记录。
 
-`gate-policy.json` 里还能配「所有模式都生效」的硬规则（`deny` 与 `denyPaths` 在 yolo 下也阻断，优先级高于 `allow` 与模式）：
+`gate-policy.json` 里还能配「所有模式都生效」的硬规则（`deny` 与 `denyPaths` 在 yolo 下也阻断，优先级高于 `allow` 与模式；`denyPaths` 会对原始串、展开 `~` 的绝对路径、真实路径分别匹配）：
 
 ```json
 {
@@ -64,8 +65,8 @@ pi 会忽略这些多出来的字段在前台执行，曾把子 agent 挂死 1h1
 ```
 
 - `deny` 匹配 bash/bg_run 命令文本，`denyPaths` 匹配 write/edit 路径（都支持字符串或 `{ "commandRe": "..." }` 写法）
-- `disableYolo: true` 时 yolo 退化为 standard（对齐 Gemini CLI 的 `disableYoloMode`）
-- 文件路径可用 `PI_SAFETY_GATE_POLICY` 覆盖
+- `disableYolo: true` 时 yolo 退化为 standard（对齐 Gemini CLI 的 `disableYoloMode`），widget 与 `/gate` 显示的是**生效模式**
+- 文件路径可用 `PI_SAFETY_GATE_POLICY` 覆盖；另有 `PI_SAFETY_GATE_CONFIG`（模式文件）、`PI_SAFETY_GATE_LOG`（日志文件）
 
 ---
 
@@ -99,7 +100,8 @@ mkdir -p '~/.pi/eink/trash/<timestamp>' && mv -- dist '~/.pi/eink/trash/<timesta
 }
 ```
 
-- 只对 `dangerous` 生效；`critical`、受保护路径、以及**所有 `rm` 类 finding** 永不自动放行（危险 rm 不会被 allow 规则核准；cwd 内安全 rm 由废纸篓改写接管）
+- 只对 `dangerous` 生效；`critical`、受保护路径、以及**所有 `rm` 类 finding（含混合废纸篓目标）** 永不自动放行
+- **`allowUntil` 必填**：缺失/非法/过期都视为过期（allow 整体不生效）；`deny`/`denyPaths`/`disableYolo` 不受 `allowUntil` 影响
 - `allowUntil` 过期后整个文件失效，忘了撤也不会永久敞开
 - 每次放行写一行到 `~/.pi/eink/gate.log`，回来可逐条核对
 - 文件缺失或 JSON 损坏等同于不存在，不静默放行

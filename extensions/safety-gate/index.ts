@@ -21,10 +21,10 @@
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { appendFileSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { analyzeCommand, findProtectedPath, isCredentialTarget, planTrashRewrite, type Finding } from "./rules.ts";
 
 const EINK_DIR = join(homedir(), ".pi/eink");
@@ -62,34 +62,71 @@ function parseMode(value: unknown): GateMode | null {
 	return (GATE_MODES as string[]).includes(mode) ? (mode as GateMode) : null;
 }
 
+/** 进程内切换（/gate 或 shift+tab）的覆盖值：优先于 env 与配置文件。 */
+let processModeOverride: GateMode | null = null;
+let invalidConfigLogged = false;
+
 export function currentMode(): GateMode {
+	if (processModeOverride) return processModeOverride;
 	const fromEnv = parseMode(process.env.PI_SAFETY_GATE_MODE);
 	if (fromEnv) return fromEnv;
+	let raw: string;
 	try {
-		const config = JSON.parse(readFileSync(gateConfigPath(), "utf8")) as { mode?: unknown };
+		raw = readFileSync(gateConfigPath(), "utf8");
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return "standard";
+		if (!invalidConfigLogged) {
+			invalidConfigLogged = true;
+			logGate("gate-config.json unreadable; falling back to strict");
+		}
+		return "strict";
+	}
+	try {
+		const config = JSON.parse(raw) as { mode?: unknown };
 		const fromFile = parseMode(config?.mode);
 		if (fromFile) return fromFile;
 	} catch {
-		// 没配置就是 standard
+		// 落到下面的损坏处理
 	}
-	return "standard";
+	// 配置存在但损坏/模式非法：不能静默退回 standard（strict 用户会被悄悄放宽）
+	if (!invalidConfigLogged) {
+		invalidConfigLogged = true;
+		logGate("gate-config.json invalid; falling back to strict");
+	}
+	return "strict";
+}
+
+/** 测试用：清掉进程内覆盖，回到 env/文件优先级。 */
+export function resetModeOverrideForTests(): void {
+	processModeOverride = null;
 }
 
 function writeMode(mode: GateMode): void {
+	processModeOverride = mode;
 	try {
-		mkdirSync(EINK_DIR, { recursive: true });
+		mkdirSync(dirname(gateConfigPath()), { recursive: true });
 		writeJsonAtomic(gateConfigPath(), { mode });
 	} catch {
 		// 写不进去就只对当前进程生效
 	}
-	process.env.PI_SAFETY_GATE_MODE = mode;
 }
+
+function effectiveMode(): GateMode {
+	const mode = currentMode();
+	if (mode === "yolo" && loadGatePolicy().disableYolo === true) return "standard";
+	return mode;
+}
+
 /** 每一次自动放行都留痕，回来可以逐条核对。 */
-const GATE_LOG = join(EINK_DIR, "gate.log");
+function gateLogPath(): string {
+	return process.env.PI_SAFETY_GATE_LOG || join(EINK_DIR, "gate.log");
+}
 
 function logGate(line: string): void {
 	try {
-		appendFileSync(GATE_LOG, `${new Date().toISOString()}\tpid=${process.pid}\t${line}\n`);
+		// 换行/制表符转义，防止命令内容伪造日志行
+		const safe = String(line).replace(/\\/g, "\\\\").replace(/\r/g, "\\r").replace(/\n/g, "\\n").replace(/\t/g, "\\t");
+		appendFileSync(gateLogPath(), `${new Date().toISOString()}\tpid=${process.pid}\t${safe}\n`);
 	} catch {
 		// logging must never break the gate
 	}
@@ -120,8 +157,9 @@ function pruneTrash(): void {
 
 function rotateGateLog(): void {
 	try {
-		if (statSync(GATE_LOG).size <= GATE_LOG_MAX_BYTES) return;
-		renameSync(GATE_LOG, `${GATE_LOG}.1`);
+		const logPath = gateLogPath();
+		if (statSync(logPath).size <= GATE_LOG_MAX_BYTES) return;
+		renameSync(logPath, `${logPath}.1`);
 	} catch {
 		// 没有日志文件，或轮转失败：宁可不轮转，也不要丢记录
 	}
@@ -162,7 +200,8 @@ function loadGatePolicy(): GatePolicyFile {
 }
 
 function policyExpired(policy: GatePolicyFile): boolean {
-	if (typeof policy.allowUntil !== "string") return false;
+	// README 约定：allow 规则必须带 allowUntil，缺失或非法一律当作过期（忘了撤也不会永久敞开）
+	if (typeof policy.allowUntil !== "string") return true;
 	const until = Date.parse(policy.allowUntil);
 	return !Number.isFinite(until) || Date.now() > until;
 }
@@ -186,16 +225,36 @@ function denyHit(command: string, policy: GatePolicyFile): string | null {
 	return matchPatterns(policy.deny, command);
 }
 
-function denyPathHit(path: string, policy: GatePolicyFile): string | null {
-	return matchPatterns(policy.denyPaths, path);
+function denyPathHit(path: string, policy: GatePolicyFile, cwd?: string): string | null {
+	// 原始串、展开 ~ 后的绝对路径、真实路径都试一遍，避免 `~` 与绝对路径写法漏匹配
+	const candidates = new Set<string>([path]);
+	if (cwd && !path.startsWith("/")) {
+		const abs = join(cwd, path);
+		candidates.add(abs);
+	}
+	try {
+		const home = process.env.HOME ?? "";
+		if (home && path.startsWith("~/")) {
+			const expanded = join(home, path.slice(2));
+			candidates.add(expanded);
+			candidates.add(realpathSync(expanded));
+		}
+	} catch {
+		// 路径不存在：保留已展开写法
+	}
+	for (const candidate of candidates) {
+		const hit = matchPatterns(policy.denyPaths, candidate);
+		if (hit) return hit;
+	}
+	return null;
 }
 
 function policyHit(command: string, finding: Finding): string | null {
-	// critical / 受保护路径永不自动放行；rm 也不由 allow 规则核准
+	// critical / 受保护路径永不自动放行；只要命令里含 rm 也不由 allow 规则核准
 	// （对齐 Claude Code：危险 rm 不会被 Bash/Bash(*) 规则放行，安全 rm 走废纸篓改写）
-	if (finding.kind === "protected-path" || finding.severity === "critical" || finding.rm) return null;
+	if (finding.kind === "protected-path" || finding.severity === "critical" || finding.rm || finding.rmTouched) return null;
 	const policy = loadGatePolicy();
-	if (policyExpired(policy)) return null; // 过期就整体失效
+	if (policyExpired(policy)) return null; // allowUntil 缺失/非法/过期 → allow 整体不生效
 	return matchPatterns(policy.allow, command);
 }
 
@@ -414,20 +473,24 @@ async function decide(
 	}
 
 	const aborter = new AbortController();
-	const terminal: Promise<"approved" | "denied"> = ctx.hasUI
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	// 无论是终端还是 Kindle 通道，都不能无限等：超时返回 "timeout"（按拒绝处理）
+	const timeout = new Promise<"timeout">((resolve) => {
+		timer = setTimeout(() => resolve("timeout"), TERMINAL_TIMEOUT_MS);
+		(timer as { unref?: () => void }).unref?.();
+	});
+	const terminal: Promise<"approved" | "denied" | "timeout"> = ctx.hasUI
 		? ctx.ui.confirm(title, message, { signal: aborter.signal })
 			.then((yes): "approved" | "denied" => (yes ? "approved" : "denied"))
 			.catch(() => "denied" as const)
-		// No UI: the Kindle is the only channel, so this must never settle — a
-		// resolved "denied" here wins the race before the Kindle gets its turn.
-		: new Promise<"approved" | "denied">(() => {});
+		: timeout; // 无 UI：只有 Kindle 通道，超时就是 timeout
 
-	// The bridge can come back "unavailable"/"busy" instead of a verdict. That must
-	// not decide anything: fall through to the terminal, which is still open.
+	// 桥接临时不可用/忙（TOCTOU 窗口）或超时都不能永久挂住：落到 timeout
 	const kindle = remoteConfirm(ctx, kindleReason, command, aborter.signal).then((v) =>
-		v === "approved" || v === "denied" ? v : terminal);
+		v === "approved" || v === "denied" || v === "busy" ? v : "timeout" as const);
 
 	const winner = await Promise.race([kindle, terminal]);
+	if (timer !== undefined) clearTimeout(timer);
 	aborter.abort();  // dismiss the losing dialog / stop the pending poll
 	// the Kindle poll loop notices the abort on its next tick; drop the file now so
 	// the page never shows a confirmation whose tool call has already been decided
@@ -437,8 +500,7 @@ async function decide(
 	} catch {
 		// nothing parked, or another session owns it
 	}
-	if (winner === "approved" || winner === "denied") return winner;
-	if (winner === "busy") return "busy";
+	if (winner === "approved" || winner === "denied" || winner === "busy" || winner === "timeout") return winner;
 	return "denied";  // cancelled or bridge vanished: default deny
 }
 
@@ -499,7 +561,7 @@ interface ModeUiCtx {
 
 function modeLabel(mode: GateMode): string {
 	if (mode === "strict") return "strict（全部阻断，不弹确认）";
-	if (mode === "yolo") return "yolo（全部放行，仅留痕）";
+	if (mode === "yolo") return "yolo（跳过确认，仍拦凭据/deny/critical）";
 	return "standard（危险命令弹确认）";
 }
 
@@ -507,7 +569,7 @@ function modeLabel(mode: GateMode): string {
 function refreshModeWidget(ctx: ModeUiCtx | undefined): void {
 	const ui = ctx?.ui;
 	if (typeof ui?.setWidget !== "function") return;
-	const mode = currentMode();
+	const mode = effectiveMode();
 	const color = mode === "yolo" ? "error" : mode === "strict" ? "warning" : "dim";
 	const paint = typeof ui.theme?.fg === "function" ? (text: string) => ui.theme!.fg!(color, text) : (text: string) => text;
 	const line = `${paint(`🛡 safety-gate: ${modeLabel(mode)}`)} ${paint("· shift+tab 切换 /gate 指定")}`;
@@ -518,10 +580,10 @@ function refreshModeWidget(ctx: ModeUiCtx | undefined): void {
 	}
 }
 
-/** shift+tab：standard → strict → yolo → standard。 */
+/** shift+tab：standard → strict → yolo → standard（disableYolo 时在 standard/strict 之间循环）。 */
 function cycleMode(): GateMode {
-	const order: GateMode[] = ["standard", "strict", "yolo"];
-	const current = currentMode();
+	const current = effectiveMode();
+	const order: GateMode[] = loadGatePolicy().disableYolo === true ? ["standard", "strict"] : ["standard", "strict", "yolo"];
 	return order[(order.indexOf(current) + 1) % order.length];
 }
 
@@ -533,7 +595,7 @@ export default function (pi: ExtensionAPI) {
 				const arg = String(args ?? "").trim().toLowerCase();
 				const notify = cmdCtx?.ui?.notify?.bind(cmdCtx.ui);
 				if (!arg) {
-					notify?.(`safety-gate 当前模式：${currentMode()}（可选 /gate standard | strict | yolo）`, "info");
+					notify?.(`safety-gate 当前模式：${effectiveMode()}（可选 /gate standard | strict | yolo）`, "info");
 					refreshModeWidget(cmdCtx);
 					return;
 				}
@@ -583,7 +645,7 @@ export default function (pi: ExtensionAPI) {
 			const path = event.input.path as string;
 			if (typeof path !== "string") return undefined;
 
-			const deniedPath = denyPathHit(path, policy);
+			const deniedPath = denyPathHit(path, policy, cwd);
 			if (deniedPath) {
 				logGate(`deny-block (path ${deniedPath}) :: ${path}`);
 				return { block: true, reason: `Blocked by deny rule (${deniedPath}): ${path}` };
@@ -606,8 +668,32 @@ export default function (pi: ExtensionAPI) {
 			return { block: true, reason: `Path "${path}" is protected (${hit})` };
 		}
 
+		// 启动子 Pi 代理/LLM 进程：无法静态核验，三模式各有处理。
+		const backgroundAgentFinding = (label: string): Promise<{ block: boolean; reason: string } | undefined> | { block: boolean; reason: string } | undefined => {
+			const finding: Finding = {
+				kind: "background-agent",
+				severity: "dangerous",
+				reason: `${label} 会启动可调用工具的 LLM/Agent 子进程，无法静态核验其行为`,
+			};
+			if (mode === "yolo") {
+				logGate(`yolo-allow ${label}`);
+				return undefined;
+			}
+			if (mode === "strict") {
+				logGate(`strict-block (${label})`);
+				return { block: true, reason: `Blocked by safety-gate strict mode: ${finding.reason}` };
+			}
+			if (!ctx.hasUI) return { block: true, reason: `Blocked with no UI to confirm: ${finding.reason}` };
+			ctx.ui.notify(`\u26a0\ufe0f safety-gate: ${finding.reason}`, "warning");
+			return decide(ctx, "\u26a0\ufe0f safety-gate", terminalMessage(finding, label, 1, 1), finding.reason, label).then((verdict) => {
+				if (verdict === "approved") return undefined;
+				if (verdict === "timeout") return { block: true, reason: `Blocked (no answer in ${Math.max(1, Math.round(TERMINAL_TIMEOUT_MS / 1000))}s, treated as deny): ${finding.reason}` };
+				return { block: true, reason: `Blocked: ${finding.reason}` };
+			});
+		};
+
 		// pi-background-tasks 的 bg_run 自己 spawn shell，不走 bash 工具 —— 同样过规则。
-		if (event.toolName === "bash" || event.toolName === "bg_run") {
+		if (event.toolName === "bash" || event.toolName === "bg_run" || event.toolName === "powershell") {
 			const command = event.input.command as string;
 			if (typeof command !== "string") return undefined;
 
@@ -620,6 +706,10 @@ export default function (pi: ExtensionAPI) {
 						reason: `bash 不接受 ${leaked.join("/")}（那是 bg_run 的参数）；常驻进程/长命令请改用 bg_run 工具启动`,
 					};
 				}
+			}
+			// bg_run 带 isAgent:true 等价于起 LLM 子进程，与 bg_run_pi_attested 同档处理
+			if (event.toolName === "bg_run" && event.input.isAgent === true) {
+				return await backgroundAgentFinding("bg_run(isAgent=true)");
 			}
 
 			// 显式 deny 与凭据硬阻断在 yolo 下也生效
@@ -650,12 +740,13 @@ export default function (pi: ExtensionAPI) {
 			// 常驻进程只有 bg_run 才是正确用法：bg_run 一律放行。
 			if (finding.kind === "long-running-command" && event.toolName === "bg_run") return undefined;
 
-			// unparsed 只是引号不闭合（解析器限制），不是风险信号；
-			// 可解析的片段已逐段查过，没命中就不该拦。
-			if (finding.kind === "unparsed") {
-				if (ctx.hasUI) {
-					ctx.ui.notify(`safety-gate: ${finding.reason}（已放行）`, "info");
+			// 提示类（如 git branch -D）：standard 提示放行；strict 一律阻断
+			if (finding.kind === "informational") {
+				if (mode === "strict") {
+					logGate(`strict-block (${finding.kind}) :: ${command}`);
+					return { block: true, reason: `Blocked by safety-gate strict mode (${finding.kind}): ${finding.reason}` };
 				}
+				if (ctx.hasUI) ctx.ui.notify(`safety-gate: ${finding.reason}（已放行）`, "info");
 				return undefined;
 			}
 
@@ -663,6 +754,16 @@ export default function (pi: ExtensionAPI) {
 			if (mode === "strict") {
 				logGate(`strict-block (${finding.kind}) :: ${command}`);
 				return { block: true, reason: `Blocked by safety-gate strict mode (${finding.kind}): ${finding.reason}` };
+			}
+
+			// unparsed（引号不闭合等无法核验）：有 UI 的 standard 才提示放行；
+			// strict 已在上面阻断；无 UI（子 agent / -p）按 fail-closed 阻断。
+			if (finding.kind === "unparsed") {
+				if (!ctx.hasUI) {
+					return { block: true, reason: `Blocked with no UI to confirm (${finding.kind}): ${finding.reason}` };
+				}
+				ctx.ui.notify(`safety-gate: ${finding.reason}（已放行）`, "info");
+				return undefined;
 			}
 
 			// 1) 离开前预授权过的命令，不打扰（无 UI 也生效）
@@ -678,7 +779,7 @@ export default function (pi: ExtensionAPI) {
 			//    analyzeCommand 只返回第一个 finding（rm 段在前时后面的危险段没机会
 			//    被检查）——所以改写后的整条命令必须重新过一遍规则，仍有风险就不改写、
 			//    交回人工确认。
-			if (finding.rm) {
+			if (finding.rm && finding.severity !== "critical") {
 				const plan = planTrashRewrite(command, cwd, trashDirFor());
 				if (plan && !analyzeCommand(plan.command, cwd)) {
 					event.input.command = plan.command;
@@ -733,44 +834,8 @@ export default function (pi: ExtensionAPI) {
 
 		// 启动子 Pi 代理的工具：它调用的工具无法从参数静态核验，一律确认。
 		if (event.toolName === "bg_run_pi_attested") {
-			const prompt = typeof event.input.prompt === "string" ? event.input.prompt : "";
-			if (mode === "yolo") {
-				logGate(`yolo-allow bg_run_pi_attested :: ${prompt.slice(0, 300)}`);
-				return undefined;
-			}
-			const finding: Finding = {
-				kind: "background-agent",
-				severity: "dangerous",
-				reason: "bg_run_pi_attested 会启动可调用工具的 Pi 子进程，无法静态核验其行为",
-			};
-			if (mode === "strict") {
-				logGate(`strict-block (bg_run_pi_attested) :: ${prompt.slice(0, 200)}`);
-				return { block: true, reason: `Blocked by safety-gate strict mode: ${finding.reason}` };
-			}
-			if (!ctx.hasUI) {
-				return { block: true, reason: `Blocked with no UI to confirm: ${finding.reason}` };
-			}
-			ctx.ui.notify(`\u26a0\ufe0f safety-gate: ${finding.reason}`, "warning");
-			const verdict = await decide(
-				ctx,
-				"\u26a0\ufe0f safety-gate",
-				terminalMessage(finding, prompt || "(\u65e0 prompt)", 1, 1),
-				finding.reason,
-				prompt || "(\u65e0 prompt)",
-			);
-			if (verdict === "busy") {
-				return { block: true, reason: `Blocked: 另一条危险命令正在等待 Kindle 确认（${finding.reason}）` };
-			}
-			if (verdict === "timeout") {
-				return {
-					block: true,
-					reason: `Blocked (no answer in ${Math.max(1, Math.round(TERMINAL_TIMEOUT_MS / 1000))}s, treated as deny): ${finding.reason}`,
-				};
-			}
-			if (verdict !== "approved") {
-				return { block: true, reason: `Blocked by user: ${finding.reason}` };
-			}
-			return undefined;
+			const prompt = typeof event.input.prompt === "string" ? event.input.prompt : "(\u65e0 prompt)";
+			return await backgroundAgentFinding(`bg_run_pi_attested :: ${prompt.slice(0, 200)}`);
 		}
 
 		return undefined;

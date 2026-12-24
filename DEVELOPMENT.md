@@ -89,3 +89,10 @@ package 不会被已在运行的会话的 `/reload` 纳入（实测同一个 ses
 - `allow` 规则（`gate-policy.json`）新增排除：`finding.rm` 一律不由 allow 核准（危险 rm 不被 allow 放行；cwd 内安全 rm 仍由废纸篓改写接管）。
 - `yolo` 下规则层仍评估：`critical` 级别命令中止（`rm -rf /`、通配/越界删除、磁盘破坏等），`dangerous` 级别（如 `git push --force`）放行并留痕；凭据写入与 `deny`/`denyPaths` 照旧硬阻断。
 - 测试：`gate.test.ts` 增加 yolo 阻断 critical、allow 不放行 rm（改写与越界 rm 两例）。
+
+## 2026-12-25 安全复审修复
+
+- P0：mktemp 变量带 `..` 逃逸（analyzeRm/写目标都按逃逸 critical 处理）；analyzeCommand 改为全段聚合取最高严重度（hardBlock > critical > dangerous > notice），不再首个 finding 早返；`git branch -D` 改用 `informational` kind；路径判定加 realpath（凭据/受保护路径/设备/denyPaths）；cp/mv/install/rsync/ln 检查全部位置参数，sed/perl 识别 `--in-place`/`-pi` 并跳过 `-e` 载荷。
+- P1：`$HOME`/未知变量写目标 → critical（yolo 也拦）；`sudo/doas/su/pkexec` 递归分析内层命令；`chmod/chown` 命中系统/home 目录 → critical；dd 设备 / mkfs / diskutil / 设备写入 → critical；删除 `~/.pi/agent`、`~/.pi/eink` 等受保护根 → hardBlock；门禁自身状态文件（allow_ips/gate-config/gate-policy/bridges/pending/answer）加入凭据集；`source`/`.`/`<<<`/进程替换/heredoc 写脚本再执行（含 Python 内联破坏代码）纳入；`curl | env sh` 剥 wrapper；废纸篓改写拒绝 cd 出原始 cwd 且不自动改写 critical；常驻命令改为按 segment token 判定（修 `cat vite.config.ts` 误报，补 `python3 -u …`、`tail --follow` 等漏报）。
+- 行为：unparsed 在 strict / 无 UI 下阻断；`allow` 规则排除 `rmTouched`（混合废纸篓目标）；`allowUntil` 必填；`disableYolo` 对 widget/命令生效；`writeMode` 用进程内覆盖，不再改 `process.env`；配置损坏退回 strict 并记日志；`bg_run isAgent:true` 与 `bg_run_pi_attested` 同档；桥接通道也有 90s 超时且无 UI 不再永不 settle；`powershell` 纳入规则；`logGate` 转义换行并支持 `PI_SAFETY_GATE_LOG`。
+- 测试：rules 258 → 258（更新分级断言）+ gate 63 → 71（测试隔离 + 一轮修复回归用例）。

@@ -309,7 +309,7 @@ expect(planTrashRewrite("rm -rf /Users/dev/Downloads/old", CWD, T) === null, "cw
 		"rm 之后才赋值的变量不得拿去改写", "not null");
 }
 
-severityIs("rm 之后才赋值的变量不解析", "rm -rf $D/x; D=/tmp/zzz", "dangerous");
+severityIs("rm 之后才赋值的变量不解析", "rm -rf $D/x; D=/tmp/zzz", "critical");
 // mktemp -d 出来的目录：rm -rf $TMPH 是一次性内容，不拦
 allowed("mktemp 目录的删除", "TMPH=$(mktemp -d) && mkdir -p $TMPH/x && echo hi > $TMPH/x/a; rm -rf $TMPH");
 allowed("mktemp 目录带后缀", "TMP=$(mktemp -d); rm -rf $TMP/sub 2>/dev/null");

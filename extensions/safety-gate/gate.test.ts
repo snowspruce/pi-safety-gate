@@ -3,11 +3,21 @@
  * bg_run 自己 spawn shell、不走 bash 工具，必须和 bash 走同一套规则；
  * 启动子 Pi 的 bg_run_pi_attested 无 UI 一律阻断。
  */
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import gate, { currentMode } from "./index.ts";
+// 测试必须与用户真实配置隔离：否则用户用过 /gate 或 shift+tab 后 npm test 就会红
+const TEST_DIR = mkdtempSync(join(tmpdir(), "gate-test-"));
+process.env.PI_SAFETY_GATE_CONFIG = join(TEST_DIR, "gate-config.json");
+process.env.PI_SAFETY_GATE_POLICY = join(TEST_DIR, "gate-policy.json");
+process.env.PI_SAFETY_GATE_LOG = join(TEST_DIR, "gate.log");
+delete process.env.PI_SAFETY_GATE_MODE;
+
+const gateMod = await import("./index.ts");
+const gate = gateMod.default;
+const currentMode = gateMod.currentMode;
+const resetModeOverride = gateMod.resetModeOverrideForTests;
 
 const handlers: Record<string, (event: any, ctx: any) => Promise<any>> = {};
 gate({ on: (event: string, handler: any) => { handlers[event] = handler; } } as any);
@@ -91,7 +101,8 @@ expect(r9?.block === true && /bg_run/.test(String(r9?.reason)), "bash 带 bg_run
 // --- 模式：standard / strict / yolo ---
 {
 	const prevEnv = process.env.PI_SAFETY_GATE_MODE;
-	const setMode = (m: string) => { process.env.PI_SAFETY_GATE_MODE = m; };
+	resetModeOverride();
+	const setMode = (m: string) => { resetModeOverride(); process.env.PI_SAFETY_GATE_MODE = m; };
 
 	// strict：UI 下也直接阻断、不弹确认；rm 也不改写
 	setMode("strict");
@@ -183,6 +194,7 @@ expect(r9?.block === true && /bg_run/.test(String(r9?.reason)), "bash 带 bg_run
 	await commands.gate.handler("bogus", ui);
 	expect(currentMode() === "yolo", "非法参数不应改变模式", currentMode());
 
+	resetModeOverride();
 	if (prevEnv === undefined) delete process.env.PI_SAFETY_GATE_MODE; else process.env.PI_SAFETY_GATE_MODE = prevEnv;
 	if (prevCfg === undefined) delete process.env.PI_SAFETY_GATE_CONFIG; else process.env.PI_SAFETY_GATE_CONFIG = prevCfg;
 	rmSync(cfgDir, { recursive: true, force: true });
@@ -196,7 +208,6 @@ expect(r9?.block === true && /bg_run/.test(String(r9?.reason)), "bash 带 bg_run
 	const dir = mkdtempSync(join(tmpdir(), "gate-policy-"));
 	process.env.PI_SAFETY_GATE_CONFIG = join(dir, "gate-config.json");
 	process.env.PI_SAFETY_GATE_POLICY = join(dir, "gate-policy.json");
-	const { writeFileSync } = await import("node:fs");
 	writeFileSync(process.env.PI_SAFETY_GATE_POLICY, JSON.stringify({
 		deny: [{ commandRe: "^git push (--force|-f)\\b" }],
 		denyPaths: ["\\.ssh/"],
@@ -214,6 +225,7 @@ expect(r9?.block === true && /bg_run/.test(String(r9?.reason)), "bash 带 bg_run
 	const dis = await call("bash", { command: "python3 scripts/native_fixture.py" });
 	expect(dis?.block === true, "disableYolo 时 yolo 应退化为 standard（常驻命令无 UI 阻断）", JSON.stringify(dis));
 
+	resetModeOverride();
 	if (prevEnv === undefined) delete process.env.PI_SAFETY_GATE_MODE; else process.env.PI_SAFETY_GATE_MODE = prevEnv;
 	if (prevCfg === undefined) delete process.env.PI_SAFETY_GATE_CONFIG; else process.env.PI_SAFETY_GATE_CONFIG = prevCfg;
 	if (prevPolicy === undefined) delete process.env.PI_SAFETY_GATE_POLICY; else process.env.PI_SAFETY_GATE_POLICY = prevPolicy;
@@ -227,7 +239,6 @@ expect(r9?.block === true && /bg_run/.test(String(r9?.reason)), "bash 带 bg_run
 	const dir = mkdtempSync(join(tmpdir(), "gate-allow-"));
 	process.env.PI_SAFETY_GATE_POLICY = join(dir, "gate-policy.json");
 	process.env.PI_SAFETY_GATE_MODE = "standard";
-	const { writeFileSync } = await import("node:fs");
 	writeFileSync(process.env.PI_SAFETY_GATE_POLICY, JSON.stringify({ allow: [{ commandRe: "^rm\\b" }] }));
 	let confirms = 0;
 	const ui = { hasUI: true, cwd: CWD, ui: { notify() {}, confirm: async () => { confirms++; return false; } } };
@@ -242,6 +253,94 @@ expect(r9?.block === true && /bg_run/.test(String(r9?.reason)), "bash 带 bg_run
 
 	if (prevPolicy === undefined) delete process.env.PI_SAFETY_GATE_POLICY; else process.env.PI_SAFETY_GATE_POLICY = prevPolicy;
 	if (prevMode === undefined) delete process.env.PI_SAFETY_GATE_MODE; else process.env.PI_SAFETY_GATE_MODE = prevMode;
+	rmSync(dir, { recursive: true, force: true });
+}
+
+// --- 修复回归：P0/P1 绕过与模式边界 ---
+{
+	const prevEnv = process.env.PI_SAFETY_GATE_MODE;
+	const prevCfg = process.env.PI_SAFETY_GATE_CONFIG;
+	const prevPolicy = process.env.PI_SAFETY_GATE_POLICY;
+	resetModeOverride();
+	const dir = mkdtempSync(join(tmpdir(), "gate-regress-"));
+	process.env.PI_SAFETY_GATE_CONFIG = join(dir, "gate-config.json");
+	process.env.PI_SAFETY_GATE_POLICY = join(dir, "gate-policy.json");
+	process.env.PI_SAFETY_GATE_MODE = "standard";
+
+	// unparsed 在 strict / 无 UI 下必须阻断（以前提示放行）
+	const unp = await call("bash", { command: 'echo "unclosed' });
+	expect(unp?.block === true, "standard 无 UI 下 unparsed 应阻断（fail-closed）", JSON.stringify(unp));
+	process.env.PI_SAFETY_GATE_MODE = "strict";
+	const strictUnp = await callWith({ hasUI: true, cwd: CWD, ui: { notify() {}, confirm: async () => true } }, "bash", { command: 'echo "unclosed' });
+	expect(strictUnp?.block === true && /strict/.test(String(strictUnp?.reason)), "strict 下 unparsed 应阻断", JSON.stringify(strictUnp));
+
+	// informational（git branch -D）在 standard 放行、strict 阻断
+	process.env.PI_SAFETY_GATE_MODE = "standard";
+	let confirms = 0;
+	const ui = () => ({ hasUI: true, cwd: CWD, ui: { notify() {}, confirm: async () => { confirms++; return false; } } });
+	const branchDel = await callWith(ui(), "bash", { command: "git branch -D tmp" });
+	expect(branchDel === undefined && confirms === 0, "standard 下 git branch -D 只提示不拦", JSON.stringify(branchDel));
+	process.env.PI_SAFETY_GATE_MODE = "strict";
+	const strictBranch = await callWith(ui(), "bash", { command: "git branch -D tmp" });
+	expect(strictBranch?.block === true, "strict 下 git branch -D 应阻断", JSON.stringify(strictBranch));
+
+	// yolo 下仍阻断：sudo rm -rf /、chmod -R 777 /、删受保护根、写 allow_ips
+	process.env.PI_SAFETY_GATE_MODE = "yolo";
+	for (const cmd of ["sudo rm -rf /", "chmod -R 777 /", "rm -rf ~/.pi/agent", "rm -rf ~/.pi/eink"]) {
+		const res = await callWith(ui(), "bash", { command: cmd });
+		expect(res?.block === true, `yolo 下应阻断: ${cmd}`, JSON.stringify(res));
+	}
+	const yAllowIps = await callWith(ui(), "write", { path: "~/.pi/eink/allow_ips" });
+	expect(yAllowIps?.block === true && /credential/i.test(String(yAllowIps?.reason)), "yolo 下写 allow_ips 应硬阻断", JSON.stringify(yAllowIps));
+	const yMktemp = await callWith(ui(), "bash", { command: "TMPH=$(mktemp -d); rm -rf $TMPH/../../../../.." });
+	expect(yMktemp?.block === true, "yolo 下 mktemp + .. 逃逸应阻断（critical）", JSON.stringify(yMktemp));
+	const yBranchRm = await callWith(ui(), "bash", { command: "git branch -D tmp && rm -rf /" });
+	expect(yBranchRm?.block === true, "yolo 下 git branch -D && rm -rf / 应阻断", JSON.stringify(yBranchRm));
+
+	// allow 规则：混合废纸篓 rm 不得放行；缺 allowUntil 的 allow 不生效
+	writeFileSync(process.env.PI_SAFETY_GATE_POLICY, JSON.stringify({
+		allowUntil: "2099-01-01T00:00:00Z",
+		allow: [{ commandRe: "^rm\\b" }],
+	}));
+	process.env.PI_SAFETY_GATE_MODE = "standard";
+	const mixedRm = await callWith(ui(), "bash", { command: "rm -rf ~/.pi/eink/trash/a dist" });
+	expect(mixedRm?.block === true, "allow 命中也不能放行混合废纸篓的 rm", JSON.stringify(mixedRm));
+
+	writeFileSync(process.env.PI_SAFETY_GATE_POLICY, JSON.stringify({
+		allow: [{ commandRe: "^git push --force" }],
+	}));
+	process.env.PI_SAFETY_GATE_MODE = "standard";
+	confirms = 0;
+	const pushNoUntil = await callWith(ui(), "bash", { command: "git push --force origin main" });
+	expect(confirms > 0 && pushNoUntil?.block === true, "缺 allowUntil 的 allow 规则不生效", JSON.stringify(pushNoUntil));
+
+	writeFileSync(process.env.PI_SAFETY_GATE_POLICY, JSON.stringify({
+		allowUntil: "2099-01-01T00:00:00Z",
+		allow: [{ commandRe: "^git push --force" }],
+	}));
+	confirms = 0;
+	const pushAllowed = await callWith(ui(), "bash", { command: "git push --force origin main" });
+	expect(pushAllowed === undefined && confirms === 0, "带有效 allowUntil 的 allow 规则应放行", JSON.stringify(pushAllowed));
+
+	// 常驻命令误报/漏报
+	writeFileSync(process.env.PI_SAFETY_GATE_POLICY, JSON.stringify({}));
+	process.env.PI_SAFETY_GATE_MODE = "standard";
+	const viteCfg = await call("bash", { command: "cat vite.config.ts" });
+	expect(viteCfg === undefined, "cat vite.config.ts 不应误报常驻命令", JSON.stringify(viteCfg));
+	const viteBuild = await call("bash", { command: "npx vite build" });
+	expect(viteBuild === undefined, "npx vite build 不应误报常驻命令", JSON.stringify(viteBuild));
+	const pyFixture = await call("bash", { command: "python3 -u scripts/native_fixture.py" });
+	expect(pyFixture?.block === true && /bg_run/.test(String(pyFixture?.reason)), "python3 -u fixture.py 应识别为常驻命令", JSON.stringify(pyFixture));
+
+	// bg_run isAgent:true 与 bg_run_pi_attested 同级处理
+	process.env.PI_SAFETY_GATE_MODE = "standard";
+	const bgAgent = await call("bg_run", { name: "agent", command: "pi -p 'do x'", isAgent: true });
+	expect(bgAgent?.block === true, "bg_run isAgent:true 无 UI 应阻断", JSON.stringify(bgAgent));
+
+	resetModeOverride();
+	if (prevEnv === undefined) delete process.env.PI_SAFETY_GATE_MODE; else process.env.PI_SAFETY_GATE_MODE = prevEnv;
+	if (prevCfg === undefined) delete process.env.PI_SAFETY_GATE_CONFIG; else process.env.PI_SAFETY_GATE_CONFIG = prevCfg;
+	if (prevPolicy === undefined) delete process.env.PI_SAFETY_GATE_POLICY; else process.env.PI_SAFETY_GATE_POLICY = prevPolicy;
 	rmSync(dir, { recursive: true, force: true });
 }
 

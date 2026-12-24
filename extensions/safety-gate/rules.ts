@@ -14,11 +14,11 @@
  *   4. 路径按 segment 判定 —— `.env.example` / `.github/` 不再误伤
  */
 
-import { readdirSync, statSync } from "node:fs";
+import { readdirSync, realpathSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join, normalize, resolve, sep } from "node:path";
 
-export type FindingKind = "dangerous-command" | "protected-path" | "unparsed" | "background-agent" | "long-running-command";
+export type FindingKind = "dangerous-command" | "protected-path" | "unparsed" | "background-agent" | "long-running-command" | "informational";
 
 /**
  * 分级由「后果有多不可逆 + 范围有多大」决定，不是由命令多吓人决定：
@@ -40,6 +40,8 @@ export interface Finding {
 	hardBlock?: boolean;
 	/** rm 的结构化信息：index.ts 用它决定能否把删除改写成「移入废纸篓」。 */
 	rm?: { targets: string[]; recursive: boolean; force: boolean };
+	/** 只要命令里含 rm 就为 true（混合废纸篓目标时 rm 为空，但 allow 规则仍不得放行）。 */
+	rmTouched?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -71,7 +73,41 @@ const EINK_HOME = join(homedir(), ".pi", "eink");
  * 注意只认 `*.log` 后缀，`rm -rf ~/.pi/eink/*` 里的 token 依然受保护。
  */
 const DISPOSABLE_SUFFIX = /\.log(\.\d+)?$/;
-const EINK_CREDENTIAL_FILES = new Set(["token", "pin", "masked_secrets"]);
+const EINK_CREDENTIAL_FILES = new Set([
+	"token",
+	"pin",
+	"masked_secrets",
+	"allow_ips",
+	"gate-config.json",
+	"gate-policy.json",
+	"bridges.json",
+	"pending.json",
+	"answer.json",
+]);
+
+/** 最近的存在的祖先做 realpath 再拼剩余段：目标不存在时也能拆穿目录穿越/符号链接。 */
+function resolveRealPath(abs: string): string {
+	try {
+		return realpathSync(abs);
+	} catch {
+		// 逐级向上找存在的祖先
+	}
+	const parts = abs.split(sep).filter(Boolean);
+	for (let i = parts.length - 1; i > 0; i--) {
+		const ancestor = (abs.startsWith(sep) ? sep : "") + parts.slice(0, i).join(sep);
+		try {
+			const real = realpathSync(ancestor || sep);
+			return normalize(join(real, ...parts.slice(i)));
+		} catch {
+			// 继续向上
+		}
+	}
+	return abs;
+}
+
+function isProtectedRoot(abs: string): boolean {
+	return protectedRootHit(abs) !== null;
+}
 
 function isDisposableEinkPath(abs: string): boolean {
 	if (abs !== EINK_HOME && !abs.startsWith(EINK_HOME + sep)) return false;
@@ -145,12 +181,12 @@ function expandHome(p: string): string {
  * 返回命中的原因说明；未命中返回 null。
  * `rawPath` 可以是相对路径（相对 `cwd` 解析）或 `~` 开头。
  */
-/** 写/改目标是否是 pi 凭据文件（yolo 模式下也阻断）。 */
+/** 写/改目标是否是 pi 凭据文件（yolo 模式下也阻断）；符号链接按真实路径判。 */
 export function isCredentialTarget(rawPath: string, cwd: string): boolean {
 	if (typeof rawPath !== "string" || rawPath.trim() === "") return false;
 	const expanded = expandHome(rawPath.trim());
 	const abs = normalize(isAbsolute(expanded) ? expanded : resolve(cwd, expanded));
-	return isCredentialPath(abs);
+	return isCredentialPath(abs) || isCredentialPath(resolveRealPath(abs));
 }
 
 export function findProtectedPath(rawPath: string, cwd: string): string | null {
@@ -158,27 +194,30 @@ export function findProtectedPath(rawPath: string, cwd: string): string | null {
 
 	const expanded = expandHome(rawPath.trim());
 	const abs = normalize(isAbsolute(expanded) ? expanded : resolve(cwd, expanded));
-	const segments = abs.split(sep).filter(Boolean);
-	const base = segments[segments.length - 1] ?? "";
+	// 字面路径与真实路径（符号链接）都查一遍
+	for (const candidate of new Set([abs, resolveRealPath(abs)])) {
+		const segments = candidate.split(sep).filter(Boolean);
+		const base = segments[segments.length - 1] ?? "";
 
-	if (isRegenerableCache(abs)) return null; // node_modules/.cache、__pycache__ 之类先放行
+		if (isRegenerableCache(candidate)) return null; // node_modules/.cache、__pycache__ 之类先放行
 
-	for (const segment of segments) {
-		if (PROTECTED_DIR_SEGMENTS.has(segment)) {
-			return `"${segment}" is a protected directory`;
+		for (const segment of segments) {
+			if (PROTECTED_DIR_SEGMENTS.has(segment)) {
+				return `"${segment}" is a protected directory`;
+			}
 		}
-	}
 
-	const rootHit = protectedRootHit(abs);
-	if (rootHit) return rootHit;
+		const rootHit = protectedRootHit(candidate);
+		if (rootHit) return rootHit;
 
-	if (/^\.env(\..+)?$/i.test(base)) {
-		const suffix = base.split(".").slice(2).join(".").toLowerCase();
-		if (!ENV_TEMPLATE_SUFFIXES.has(suffix)) return "env file may contain secrets";
-	}
+		if (/^\.env(\..+)?$/i.test(base)) {
+			const suffix = base.split(".").slice(2).join(".").toLowerCase();
+			if (!ENV_TEMPLATE_SUFFIXES.has(suffix)) return "env file may contain secrets";
+		}
 
-	if (/^id_(rsa|dsa|ecdsa|ed25519)$/i.test(base) || /\.(pem|key|p12|pfx|keystore|jks)$/i.test(base)) {
-		return "looks like a private key or certificate";
+		if (/^id_(rsa|dsa|ecdsa|ed25519)$/i.test(base) || /\.(pem|key|p12|pfx|keystore|jks)$/i.test(base)) {
+			return "looks like a private key or certificate";
+		}
 	}
 
 	return null;
@@ -328,8 +367,8 @@ function redirectTargets(tokens: string[]): string[] {
 /** wrapper 会掩盖真正的命令名，需要剥掉后继续解析。 */
 const WRAPPERS = new Set(["command", "builtin", "env", "nohup", "nice", "time", "stdbuf", "exec", "setsid", "ionice"]);
 const ELEVATORS = new Set(["sudo", "doas", "su", "runas", "pkexec"]);
-const SHELLS = new Set(["sh", "bash", "zsh", "dash", "ksh", "fish"]);
-const INTERPRETERS = new Set(["python", "python2", "python3", "node", "perl", "ruby", "php"]);
+const SHELLS = new Set(["sh", "bash", "zsh", "dash", "ksh", "fish", "source", "."]);
+const INTERPRETERS = new Set(["python", "python2", "python3", "node", "perl", "ruby", "php", "bun", "deno"]);
 const FILESYSTEM_DESTROYERS = new Set([
 	"mkfs",
 	"newfs",
@@ -385,7 +424,8 @@ export function collectWriteTargets(command: string, args: string[], tokens: str
 		case "install":
 		case "rsync":
 		case "ln":
-			if (positional.length > 0) targets.push(positional[positional.length - 1]);
+			// 源和目标都可能触及凭据/受保护路径（`mv ~/.pi/agent/auth.json /tmp/a`），都要检查
+			targets.push(...positional);
 			break;
 		case "rm":
 		case "rmdir":
@@ -393,15 +433,18 @@ export function collectWriteTargets(command: string, args: string[], tokens: str
 			targets.push(...positional);
 			break;
 		case "sed":
-		case "perl":
-			// `sed -i 's|a|b|' f`：第一个位置参数是脚本，不是路径。
-			// 把脚本当写入目标会误报「写受保护路径」——真实踩过：改门禁自己的测试文件被自己拦下。
-			if (hasExactFlag(args, "-i") || args.some((a) => a.startsWith("-i"))) {
-				// macOS 的 `sed -i '' 's/x/y/' f` 会把空串当独立参数传进来，先剔掉再取路径
+		case "perl": {
+			// `sed -i` / `sed --in-place` / `perl -pi -e …` 都是原地改写
+			const inPlace =
+				hasExactFlag(args, "-i", "--in-place") ||
+				args.some((a) => /^-[a-zA-Z]*i/.test(a) || a.startsWith("--in-place"));
+			if (inPlace) {
+				// 第一个位置参数是脚本/代码（macOS 的 `sed -i ''` 还会多一个空串），后面才是文件
 				const nonEmpty = positional.filter((arg) => arg !== "");
 				targets.push(...nonEmpty.slice(1));
 			}
 			break;
+		}
 		case "dd":
 			for (const arg of args) {
 				if (arg.startsWith("of=")) targets.push(arg.slice(3));
@@ -464,6 +507,7 @@ function isEphemeralPath(abs: string): boolean {
 
 function isInsideCwd(abs: string, cwd: string): boolean {
 	const base = resolve(cwd);
+	if (base === sep) return abs === sep; // cwd 是 / 时不能把任意路径都算「在里面」
 	return abs === base || abs.startsWith(base.endsWith(sep) ? base : base + sep);
 }
 
@@ -514,9 +558,14 @@ function analyzeRm(args: string[], cwd: string, vars: Map<string, string> = new 
 	const literals = args.filter((a) => !a.startsWith("-")).map((a) => resolveLiteral(a, vars));
 	// 清废纸篓是例行维护，不该拦，也不该计入「出 cwd / 大量文件」的判断。
 	const disposable = (target: string): boolean => {
-		// `TMPH=$(mktemp -d); ...; rm -rf $TMPH`：目标必然是一次性临时目录
-		const tempName = /^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?/.exec(target)?.[1];
-		if (tempName !== undefined && tempVars.has(tempName)) return true;
+		// `TMPH=$(mktemp -d); ...; rm -rf $TMPH`：只有确实落在临时目录内才算一次性；
+		// `$TMPH/../..` 可以借 `..` 逃出去，必须按真实风险处理。
+		const tempMatch = /^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?(.*)$/.exec(target);
+		if (tempMatch && tempVars.has(tempMatch[1])) {
+			const rest = tempMatch[2] ?? "";
+			if (rest.split(/[\\/]+/).includes("..")) return false;
+			return true;
+		}
 		const expanded = expandHome(target);
 		const abs = normalize(isAbsolute(expanded) ? expanded : resolve(cwd, expanded));
 		return isDisposableEinkPath(abs) || isRegenerableCache(abs);
@@ -528,16 +577,19 @@ function analyzeRm(args: string[], cwd: string, vars: Map<string, string> = new 
 
 	let base: Finding | null = null;
 	const risky = targets.find(isDangerousRoot);
-	// 混合目标（废纸篓 + 真实路径）不参与「移动进废纸篓」的改写，避免套娃
+	// 混合目标（废纸篓 + 真实路径）不参与「移动进废纸篓」的改写，避免套娃；
+	// 但 rmTouched 让 allow 规则知道这条命令里有 rm，不能自动放行
+	const rmTouched = true;
 	const rm = trashTargets.length > 0 ? undefined : { targets, recursive, force };
 	if (recursive && force) {
-		base = { kind: "dangerous-command", severity: "dangerous", reason: "Recursive force delete (rm -rf)", rm };
+		base = { kind: "dangerous-command", severity: "dangerous", reason: "Recursive force delete (rm -rf)", rm, rmTouched };
 	} else if (recursive && risky !== undefined) {
 		base = {
 			kind: "dangerous-command",
 			severity: "dangerous",
 			reason: `Recursive delete of a root-level path ("${risky}")`,
 			rm,
+			rmTouched,
 		};
 	} else if (force && risky !== undefined) {
 		base = {
@@ -545,6 +597,7 @@ function analyzeRm(args: string[], cwd: string, vars: Map<string, string> = new 
 			severity: "dangerous",
 			reason: `Force delete of a root-level path ("${risky}")`,
 			rm,
+			rmTouched,
 		};
 	}
 	if (!base) return null;
@@ -589,19 +642,23 @@ function analyzeGit(args: string[]): Finding | null {
 	}
 
 	// --dry-run / -n 明确不写远端：强制推送的规则不该把它也拦下来。
-	const dryRun = hasExactFlag(args, "--dry-run") || args.includes("-n");
-	if (subcommand === "push" && !dryRun && (hasShortFlag(args, "f") || hasExactFlag(args, "--force"))) {
-		return { kind: "dangerous-command", severity: "dangerous", reason: "Force push overwrites remote history (use --force-with-lease)" };
+	const dryRun = hasExactFlag(args, "--dry-run") || hasShortFlag(args, "n");
+	if (subcommand === "push" && !dryRun) {
+		// `git push origin +main` 等价强推
+		const refspecForce = args.some((a) => !a.startsWith("-") && a !== subcommand && a.startsWith("+"));
+		if (hasShortFlag(args, "f") || hasExactFlag(args, "--force") || refspecForce) {
+			return { kind: "dangerous-command", severity: "dangerous", reason: "Force push overwrites remote history (use --force-with-lease)" };
+		}
 	}
 	if (subcommand === "reset" && hasExactFlag(args, "--hard")) {
 		return { kind: "dangerous-command", severity: "dangerous", reason: "git reset --hard discards uncommitted work" };
 	}
-	if (subcommand === "clean" && hasShortFlag(args, "f")) {
+	if (subcommand === "clean" && !dryRun && (hasShortFlag(args, "f") || hasExactFlag(args, "--force"))) {
 		return { kind: "dangerous-command", severity: "dangerous", reason: "git clean -f deletes untracked files" };
 	}
 	if (subcommand === "branch" && hasExactFlag(args, "-D")) {
-		// 删掉的只是 ref，提交还在 reflog 里，能捞回来 → 只提示
-		return { kind: "unparsed", severity: "notice", reason: "git branch -D removes a branch ref (recoverable from reflog)" };
+		// 删掉的只是 ref，提交还在 reflog 里，能捞回来 → 只提示（独立 kind，不再借用 unparsed）
+		return { kind: "informational", severity: "notice", reason: "git branch -D removes a branch ref (recoverable from reflog)" };
 	}
 	if (subcommand === "checkout" && hasExactFlag(args, "--")) {
 		const pathspec = args[args.indexOf("--") + 1];
@@ -609,17 +666,33 @@ function analyzeGit(args: string[]): Finding | null {
 			return { kind: "dangerous-command", severity: "dangerous", reason: "git checkout -- . discards uncommitted changes" };
 		}
 	}
+	if (subcommand === "restore") {
+		const pathspecs = args.slice(args.indexOf("restore") + 1).filter((a) => !a.startsWith("-"));
+		if (pathspecs.some((p) => p === "." || p === "*" || p === ":/")) {
+			return { kind: "dangerous-command", severity: "dangerous", reason: "git restore . discards uncommitted changes" };
+		}
+	}
 	return null;
 }
 
-function analyzePermissions(command: string, args: string[]): Finding | null {
+function analyzePermissions(command: string, args: string[], cwd: string): Finding | null {
 	const worldWritable = args.some(
 		(a) => /^(0?[0-7])?777$/.test(a) || /^(a|ugo)?\+rwx$/i.test(a) || /^o\+w$/i.test(a) || /^a=rwx$/i.test(a),
 	);
-	if (worldWritable) {
-		return { kind: "dangerous-command", severity: "dangerous", reason: `${command} makes a path world-writable` };
-	}
-	return null;
+	if (!worldWritable) return null;
+	const positional = args.filter((a) => !a.startsWith("-"));
+	const systemTarget = positional.some((raw) => {
+		if (/^[0-7]{3,4}$/.test(raw) || /^[augo+=-]/.test(raw)) return false; // 模式串，不是路径
+		const expanded = expandHome(raw);
+		const abs = normalize(isAbsolute(expanded) ? expanded : resolve(cwd, expanded));
+		return abs === sep || isDangerousRoot(raw) || DANGEROUS_ROOT_PREFIX.test(abs) || abs === homedir();
+	});
+	return {
+		kind: "dangerous-command",
+		severity: systemTarget ? "critical" : "dangerous",
+		reason: `${command} makes ${systemTarget ? "a system/home path" : "a path"} world-writable`,
+		...(systemTarget ? { evidence: positional.map((p) => `chmod target: ${p}`) } : {}),
+	};
 }
 
 function analyzeFind(args: string[], cwd: string): Finding | null {
@@ -662,13 +735,21 @@ function analyzeFind(args: string[], cwd: string): Finding | null {
 
 /** 从 `sh -c` / `eval` / `xargs` / `python -c` 里取出待执行的载荷。 */
 function extractPayload(command: string, args: string[]): string | null {
+	// heredoc 字符串 `bash <<< 'rm -rf /'`
+	const hereIndex = args.indexOf("<<<");
+	if (hereIndex >= 0 && args[hereIndex + 1] !== undefined && (SHELLS.has(command) || INTERPRETERS.has(command))) {
+		return args.slice(hereIndex + 1).join(" ");
+	}
 	if (SHELLS.has(command)) {
 		const index = args.findIndex((a) => a === "-c" || /^-[a-z]*c[a-z]*$/i.test(a));
 		if (index >= 0 && args[index + 1] !== undefined) return args.slice(index + 1).join(" ");
 		return null;
 	}
 	if (INTERPRETERS.has(command)) {
-		const index = args.findIndex((a) => a === "-c" || a === "-e");
+		// `perl -pi -e 's/a/b/' file` 是原地改文件：交给写入目标检查，不能当内联载荷吞掉
+		if (command === "perl" && args.some((a) => /^-[a-zA-Z]*i/.test(a) || a.startsWith("--in-place"))) return null;
+		const flags = command === "php" ? ["-c", "-e", "-r"] : ["-c", "-e", "--eval"];
+		const index = args.findIndex((a) => flags.includes(a) || /^-e.+/.test(a) || /^--eval=/.test(a));
 		if (index >= 0 && args[index + 1] !== undefined) return args.slice(index + 1).join(" ");
 		return null;
 	}
@@ -750,7 +831,10 @@ function splitRedirections(tokens: string[]): { args: string[]; redirects: strin
 /** `$D/x` 或 `$D`：同一条命令里能解析出字面量赋值就代入，解析不了原样返回。 */
 function resolveLiteral(token: string, vars: Map<string, string>): string {
 	if (!token.startsWith("$")) return token;
-	return resolveVar(token, vars) ?? expandLeadingVar(token, vars) ?? token;
+	const resolved = resolveVar(token, vars) ?? expandLeadingVar(token, vars);
+	if (resolved !== null) return resolved;
+	// `$HOME` / `${HOME}` 是已知常量
+	return token.replace(/\$\{?HOME\}?/g, homedir());
 }
 
 /** `$D/profiles/x` → 用 `D=` 的字面量值展开前缀；解析不了返回 null。 */
@@ -823,6 +907,18 @@ function analyzeSegment(
 	}
 
 	if (ELEVATORS.has(command)) {
+		// 递归看被提权的命令本身：`sudo rm -rf /` 不能降级成普通提权
+		const ELEVATOR_VALUE_FLAGS = new Set(["-u", "-g", "-p", "-C", "-h", "-U", "-r", "-t", "-D", "--user", "--group", "--prompt"]);
+		let i = 0;
+		while (i < args.length && args[i].startsWith("-")) {
+			if (ELEVATOR_VALUE_FLAGS.has(args[i])) i++;
+			i++;
+		}
+		const innerArgs = args.slice(i);
+		if (innerArgs.length > 0 && depth < 3) {
+			const inner = analyzeSegment(innerArgs.join(" "), cwd, depth + 1, vars, tempVars);
+			if (inner) return { ...inner, reason: `${command}: ${inner.reason}` };
+		}
 		return { kind: "dangerous-command", severity: "dangerous", reason: `"${command}" runs with elevated privileges` };
 	}
 
@@ -854,26 +950,33 @@ function analyzeSegment(
 	// 写入目标 → 受保护路径 / 设备
 	for (const rawTarget of collectWriteTargets(command, args, tokens)) {
 		if (!rawTarget.startsWith("$") && !looksLikePath(rawTarget)) continue;
-		// `$TMP=$(mktemp -d)` 之后往 $TMP 里写：路径必然在临时目录内
-		const tempName = /^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?/.exec(rawTarget)?.[1];
-		if (tempName !== undefined && tempVars.has(tempName)) continue;
-		const target = rawTarget.startsWith("$")
-			? (resolveVar(rawTarget, vars) ?? expandLeadingVar(rawTarget, vars) ?? rawTarget)
-			: rawTarget;
+		// `$TMP=$(mktemp -d)` 之后往 $TMP 里写：只有不带 `..` 逃逸才算临时目录内
+		const tempMatch = /^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?(.*)$/.exec(rawTarget);
+		if (tempMatch && tempVars.has(tempMatch[1])) {
+			const rest = tempMatch[2] ?? "";
+			if (!rest.split(/[\\/]+/).includes("..")) continue;
+			return {
+				kind: "dangerous-command",
+				severity: "critical",
+				reason: `Write target escapes a mktemp temp dir via ".." ("${rawTarget}")`,
+			};
+		}
+		const target = rawTarget.startsWith("$") ? resolveLiteral(rawTarget, vars) : rawTarget;
 		if (target.startsWith("$")) {
 			return {
 				kind: "dangerous-command",
-				severity: "dangerous",
+				severity: "critical",
 				reason: `Write target is a variable expansion ("${target}"); cannot verify it is safe`,
 			};
 		}
-		if (isDeviceWrite(target)) {
-			return { kind: "dangerous-command", severity: "dangerous", reason: `Writes raw data to a device ("${target}")` };
-		}
-		// 凭据：连确认都不给。删了/写坏了就等于这个会话的远程通道被劫持。
 		const expandedTarget = expandHome(target);
 		const absTarget = normalize(isAbsolute(expandedTarget) ? expandedTarget : resolve(cwd, expandedTarget));
-		if (isCredentialPath(absTarget)) {
+		const realTarget = resolveRealPath(absTarget);
+		if (isDeviceWrite(target) || isDeviceWrite(absTarget) || isDeviceWrite(realTarget)) {
+			return { kind: "dangerous-command", severity: "critical", reason: `Writes raw data to a device ("${target}")` };
+		}
+		// 凭据：连确认都不给。删了/写坏了就等于这个会话的远程通道被劫持。
+		if (isCredentialPath(absTarget) || isCredentialPath(realTarget)) {
 			return {
 				kind: "protected-path",
 				severity: "critical",
@@ -883,6 +986,15 @@ function analyzeSegment(
 		}
 		const hit = findProtectedPath(target, cwd);
 		if (hit) {
+			// 受保护根（~/.pi/agent、~/.pi/eink）整体删改会连带凭据与门禁自身 → 同样硬阻断
+			if (isProtectedRoot(absTarget) || isProtectedRoot(realTarget)) {
+				return {
+					kind: "protected-path",
+					severity: "critical",
+					hardBlock: true,
+					reason: `Touches protected pi path ("${target}"): ${hit}`,
+				};
+			}
 			return { kind: "protected-path", severity: "dangerous", reason: `Command writes to a protected path: ${target} (${hit})` };
 		}
 	}
@@ -890,17 +1002,25 @@ function analyzeSegment(
 	if (command === "rm") return analyzeRm(splitRedirections(args).args, cwd, vars, tempVars);
 	if (command === "git") return analyzeGit(args);
 	if (command === "find") return analyzeFind(args, cwd);
-	if (command === "chmod" || command === "chown" || command === "chgrp") return analyzePermissions(command, args);
+	if (command === "chmod" || command === "chown" || command === "chgrp") return analyzePermissions(command, args, cwd);
 	if (command === "dd") {
 		const output = args.find((a) => a.startsWith("of="));
-		if (output) return { kind: "dangerous-command", severity: "dangerous", reason: `dd writes raw data to ${output.slice(3)}` };
+		if (output) {
+			const target = output.slice(3);
+			const device = target.startsWith("/dev/") || isDeviceWrite(resolveRealPath(normalize(target)));
+			return {
+				kind: "dangerous-command",
+				severity: device ? "critical" : "dangerous",
+				reason: `dd writes raw data to ${target}`,
+			};
+		}
 		return null;
 	}
 	if (FILESYSTEM_DESTROYERS.has(command) || command.startsWith("mkfs.") || command.startsWith("newfs_")) {
-		return { kind: "dangerous-command", severity: "dangerous", reason: `"${command}" can destroy a filesystem or the host` };
+		return { kind: "dangerous-command", severity: "critical", reason: `"${command}" can destroy a filesystem or the host` };
 	}
 	if (command === "diskutil" && args.some((a) => /^(erase|reformat|deleteVolume|apfs)/i.test(a))) {
-		return { kind: "dangerous-command", severity: "dangerous", reason: `"${command} ${args[0]}" erases a volume` };
+		return { kind: "dangerous-command", severity: "critical", reason: `"${command} ${args[0]}" erases a volume` };
 	}
 
 	return null;
@@ -918,11 +1038,20 @@ function analyzePipeToShell(parts: string[], separators: string[]): Finding | nu
 		const rightTokens = tokenize(parts[i + 1] ?? "");
 		if (leftTokens.length === 0 || rightTokens.length === 0) continue;
 		const left = basenameOf(leftTokens[0]).toLowerCase();
-		const right = basenameOf(rightTokens[0]).toLowerCase();
+		// 右侧剥 wrapper（`curl … | env sh` / `| command bash` / `| xargs sh`）
+		let rIndex = 0;
+		while (rIndex < rightTokens.length && (WRAPPERS.has(basenameOf(rightTokens[rIndex]).toLowerCase()) || rightTokens[rIndex] === "xargs")) {
+			const w = basenameOf(rightTokens[rIndex]).toLowerCase();
+			rIndex += 1;
+			if (w === "env") {
+				while (rIndex < rightTokens.length && (ASSIGNMENT.test(rightTokens[rIndex]) || rightTokens[rIndex].startsWith("-"))) rIndex++;
+			}
+		}
+		const right = basenameOf(rightTokens[rIndex] ?? "").toLowerCase();
 		if (["curl", "wget", "fetch"].includes(left)) {
 			// `curl … | sh` 才是执行远程代码；`curl … | python3 -c 'json.load(sys.stdin)'`
 			// 只是把下载内容当数据喂给内联程序，源码不在里面的。
-			const inlineProgram = rightTokens.slice(1).some((token) => token === "-c" || token === "-e");
+			const inlineProgram = rightTokens.slice(rIndex + 1).some((token) => token === "-c" || token === "-e");
 			if (SHELLS.has(right)) {
 				return {
 					kind: "dangerous-command",
@@ -965,6 +1094,8 @@ export function planTrashRewrite(
 ): { command: string; targets: string[] } | null {
 	const split = splitCommands(command);
 	if (split.parts.length === 0) return null;
+	// cd 会改写后续段的 cwd：`cd ~ && rm -rf Documents` 不能拿 ~ 当「cwd 内」零确认移走；
+	// 但 `cd sub && rm -rf build`（仍在原始 cwd 内）可以照常改写。
 	// 同一条命令里的字面量赋值（`D=/tmp/x; rm -rf $D/npm`）才代入，而且只代入
 	// 目标之前出现过的赋值：`rm -rf $D/x; D=/tmp/z` 在 rm 时 $D 还没有值。
 	// 别的变量照旧交回人工。
@@ -1031,7 +1162,10 @@ export function planTrashRewrite(
 			const isRm = basenameOf(tokenize(part)[0] ?? "").toLowerCase() === "rm";
 			if (isRm && rewritePart(part, probeCwd, vars) === null) return null;
 			const moved = cdTarget(part, probeCwd);
-			if (moved !== null) probeCwd = moved;
+			if (moved !== null) {
+				if (!isInsideCwd(moved, cwd)) return null;
+				probeCwd = moved;
+			}
 		}
 	}
 
@@ -1084,19 +1218,36 @@ function analyzeWriteThenRun(parts: string[], command: string, cwd: string, dept
 		const args = tokens.slice(index + 1);
 
 		if ((SHELLS.has(head) || INTERPRETERS.has(head)) && written.size > 0) {
-			const target = args.find((arg) => !arg.startsWith("-"));
-			if (target !== undefined && written.has(canonicalPathForMatch(target))) {
+			// 目标可能是位置参数，也可能是 `< file` / `<<< file` 的重定向参数
+			const positional = args.filter((arg) => !arg.startsWith("-") && !["<", "<<<", "<<", ">", ">>"].includes(arg));
+			const target = positional.find((arg) => written.has(canonicalPathForMatch(arg)));
+			if (target !== undefined) {
 				// heredoc 写出来的脚本内容就在命令文本里：分析它，只有真的有风险才拦
 				const body = bodies.get(canonicalPathForMatch(target));
 				if (body !== undefined && depth < 3) {
+					if (INTERPRETERS.has(head) && DESTRUCTIVE_INLINE_CODE.test(body)) {
+						return {
+							kind: "dangerous-command",
+							severity: "dangerous",
+							reason: `"${head}" runs inline code that deletes or spawns processes; the gate cannot verify it`,
+						};
+					}
 					const nested = analyzeCommand(body, cwd, depth + 1);
-					if (nested === null || isUnverifiableNoise(nested)) continue;
-					return nested;
+					if (nested !== null) return nested;
+					continue;
 				}
 				return {
 					kind: "dangerous-command",
 					severity: "dangerous",
 					reason: `Writes a script and then runs it in the same command ("${target}"); the gate cannot read what it contains`,
+				};
+			}
+			// `sh < /tmp/x.sh`：重定向进来的脚本不是前面刚写的也读不到内容
+			if (args.includes("<") && positional.length >= 0 && args[args.indexOf("<") + 1] !== undefined) {
+				return {
+					kind: "dangerous-command",
+					severity: "dangerous",
+					reason: `"${head}" executes a script read from a redirect; the gate cannot read what it contains`,
 				};
 			}
 		}
@@ -1189,40 +1340,126 @@ function stripHeredocs(command: string): string {
 // 阻塞，整条 workflow 卡了 1h18m。这里识别出来交给 index.ts 直接阻断并指向 bg_run。
 // ---------------------------------------------------------------------------
 
-const LONG_RUNNING_PATTERNS: Array<{ pattern: RegExp; label: string }> = [
-	{ pattern: /\b(npm|pnpm|yarn|bun)\s+(run\s+)?(dev|serve|watch|storybook)\b/, label: "npm/pnpm/yarn dev|serve|watch" },
-	{ pattern: /\b(npm|pnpm|yarn|bun)\s+run\s+\S*:?(dev|serve|watch)\b/, label: "dev|serve|watch 脚本" },
-	{ pattern: /\b(vite|nodemon|live-server|http-server|json-server|webpack-dev-server|storybook)\b/, label: "dev server" },
-	{ pattern: /\b(next|nuxt|remix|astro|svelte-kit|expo)\s+(dev|start)\b/, label: "框架 dev server" },
-	{ pattern: /\b(tsc|jest|vitest|webpack|tailwindcss)\b[^\n]*\s(--watch|-w)\b/, label: "watch 模式" },
-	{ pattern: /\bpython[0-9.]*\s+-m\s+(http\.server|SimpleHTTPServer)\b/, label: "python http server" },
-	{ pattern: /\b(flask|rails)\s+(run|server|s)\b/, label: "flask/rails server" },
-	{ pattern: /\b(uvicorn|gunicorn|php\s+-S|jekyll\s+serve|hugo\s+server|mkdocs\s+serve)\b/, label: "web server" },
-	{ pattern: /\bdocker(-compose|\s+compose)?\s+up\b(?![^\n]*\s-d\b)/, label: "docker compose up（未 -d）" },
-	{ pattern: /\btail\s+-[a-zA-Z]*f\b/, label: "tail -f" },
-	{ pattern: /(^|[;&|]\s*)watch\s+/, label: "watch" },
-	{ pattern: /\b(gh\s+run\s+watch|kubectl\s+logs\s+-f)\b/, label: "流式 watch" },
-	{
-		// node/python/ruby 跑名字带 server/serve/fixture/watch 的脚本
-		pattern: /\b(node|python[0-9.]*|ruby|php|bun|deno)\s+[^\s|&;]*[\/]?[^\s\/]*(server|serve|fixture|watch)[^\s\/]*\.(py|js|mjs|cjs|ts|rb|php|sh)\b/i,
-		label: "启动脚本（server/fixture/watch）",
-	},
-];
+const LONG_RUNNING_SCRIPT_NAME = /(server|serve|fixture|watch|daemon)/i;
+const LONG_RUNNING_PY_MODULES = new Set(["http.server", "SimpleHTTPServer"]);
 
-/** 明显会自己结束或已经后台化的写法不拦。 */
-function isBoundedOrBackgrounded(command: string): boolean {
-	const trimmed = command.trim();
+/** 单个 segment 是否已经后台化/有界（只影响这一段）。 */
+function segmentIsBoundedOrBackgrounded(segment: string): boolean {
+	const trimmed = segment.trim();
 	if (/&\s*$/.test(trimmed)) return true; // 已用 & 放后台
 	if (/\bnohup\b/.test(trimmed)) return true;
 	if (/\|\s*(head|tail\s+-n)\b/.test(trimmed)) return true;
-	if (/(^|[;&|]\s*)(timeout|gtimeout)\s+\d/.test(trimmed)) return true;
+	if (/\b(timeout|gtimeout)\s+\d/.test(trimmed)) return true;
 	return false;
 }
 
+/** 用 token 判断一段命令是不是常驻进程，避免 `cat vite.config.ts` / `grep "npm run dev"` 误报。 */
+function longRunningLabelForSegment(segment: string): string | null {
+	if (segmentIsBoundedOrBackgrounded(segment)) return null;
+	const tokens = tokenize(segment);
+	let i = 0;
+	while (i < tokens.length && ASSIGNMENT.test(tokens[i])) i++;
+	let head = basenameOf(tokens[i] ?? "").toLowerCase();
+	let args = tokens.slice(i + 1);
+	if (head === "") return null;
+
+	// 剥 wrapper
+	let guard = 0;
+	while (["env", "command", "exec", "nohup", "nice", "time", "stdbuf", "setsid"].includes(head) && guard++ < 8) {
+		let skip = 0;
+		if (head === "env") {
+			while (skip < args.length && (ASSIGNMENT.test(args[skip]) || args[skip].startsWith("-"))) skip++;
+		} else {
+			while (skip < args.length && args[skip].startsWith("-")) skip++;
+		}
+		if (skip >= args.length) return null;
+		head = basenameOf(args[skip]).toLowerCase();
+		args = args.slice(skip + 1);
+	}
+
+	// 直接执行脚本（./scripts/native_fixture.py）
+	if (LONG_RUNNING_SCRIPT_NAME.test(head) && /\.(py|js|mjs|cjs|ts|rb|php|sh)$/.test(head)) {
+		return `脚本 ${head}`;
+	}
+
+	// npx / bunx / pnpm exec
+	if (["npx", "bunx"].includes(head) || (["pnpm", "yarn", "npm", "bun"].includes(head) && args[0] === "exec")) {
+		const skip = ["pnpm", "yarn", "npm", "bun"].includes(head) ? 1 : 0;
+		const index = args.findIndex((a, idx) => idx >= skip && !a.startsWith("-"));
+		if (index >= 0) {
+			head = basenameOf(args[index]).toLowerCase();
+			args = args.slice(index + 1);
+		}
+	}
+
+	if (["npm", "pnpm", "yarn", "bun"].includes(head)) {
+		const words = args.filter((a) => !a.startsWith("-"));
+		const script = words[0] === "run" ? words[1] : words[0];
+		if (script && /^(dev|serve|watch|storybook)(:.*)?$/.test(script)) return `${head} ${script}`;
+		return null;
+	}
+	if (["vite", "nodemon", "live-server", "http-server", "json-server", "webpack-dev-server", "storybook"].includes(head)) {
+		// 一次性子命令放行：`npx vite build`、`vite preview`、`vite optimize`
+		if (head === "vite" && args.some((a) => ["build", "preview", "optimize"].includes(a))) return null;
+		return head;
+	}
+	if (["next", "nuxt", "remix", "astro", "svelte-kit", "expo"].includes(head)) {
+		const sub = args.find((a) => !a.startsWith("-"));
+		if (sub === "dev" || sub === "start") return `${head} ${sub}`;
+		return null;
+	}
+	if (["tsc", "jest", "vitest", "webpack", "tailwindcss"].includes(head)) {
+		if (args.includes("--watch") || args.includes("-w")) return `${head} --watch`;
+		return null;
+	}
+	if (/^python[0-9.]*$/.test(head)) {
+		const mIndex = args.indexOf("-m");
+		if (mIndex >= 0) {
+			const mod = args[mIndex + 1];
+			return mod && LONG_RUNNING_PY_MODULES.has(mod) ? `python -m ${mod}` : null;
+		}
+		const positional = args.filter((a) => !a.startsWith("-"));
+		const script = positional.find((a) => /\.(py|pyw)$/i.test(a) || a.includes("/"));
+		if (script && LONG_RUNNING_SCRIPT_NAME.test(basenameOf(script))) return `python ${basenameOf(script)}`;
+		return null;
+	}
+	if (["node", "ruby", "php", "sh", "bash", "zsh", "dash", "deno", "bun"].includes(head)) {
+		if (head === "node" && (args.includes("--watch") || (args.includes("-w") && !args.includes("--test")))) return "node --watch";
+		if (head === "php" && args.includes("-S")) return "php -S";
+		if (head === "bash" || head === "sh" || head === "zsh" || head === "dash") {
+			const script = args.find((a) => !a.startsWith("-") && /\.(sh|bash|zsh)$/.test(a));
+			if (script && LONG_RUNNING_SCRIPT_NAME.test(basenameOf(script))) return `${head} ${basenameOf(script)}`;
+			return null;
+		}
+		const positional = args.filter((a) => !a.startsWith("-"));
+		const script = positional.find((a) => /\.(js|mjs|cjs|ts|rb|php)$/i.test(a) || a.includes("/"));
+		if (script && LONG_RUNNING_SCRIPT_NAME.test(basenameOf(script))) return `${head} ${basenameOf(script)}`;
+		return null;
+	}
+	if (head === "flask" && args[0] === "run") return "flask run";
+	if (head === "rails" && ["run", "server", "s"].includes(args[0] ?? "")) return `rails ${args[0]}`;
+	if (["uvicorn", "gunicorn", "jekyll", "hugo", "mkdocs"].includes(head)) {
+		if (["jekyll", "hugo", "mkdocs"].includes(head) && !args.includes("serve") && !args.some((a) => a === "server")) return null;
+		return head;
+	}
+	if (head === "docker" || head === "docker-compose") {
+		if (args.includes("up") && !args.includes("-d") && !args.includes("--detach")) return "docker compose up";
+		return null;
+	}
+	if (head === "tail" && (args.includes("-f") || args.some((a) => /^-[a-zA-Z]*f[a-zA-Z]*$/.test(a)) || args.includes("--follow"))) {
+		return "tail -f";
+	}
+	if (head === "watch") return "watch";
+	if (head === "gh" && args[0] === "run" && args[1] === "watch") return "gh run watch";
+	if (head === "kubectl" && args[0] === "logs" && args.some((a) => a === "-f" || a === "--follow")) return "kubectl logs -f";
+	return null;
+}
+
 export function analyzeLongRunningCommand(command: string): Finding | null {
-	if (isBoundedOrBackgrounded(command)) return null;
-	for (const { pattern, label } of LONG_RUNNING_PATTERNS) {
-		if (pattern.test(command)) {
+	const { parts } = splitCommands(stripHeredocs(command));
+	for (const part of parts) {
+		const label = longRunningLabelForSegment(part);
+		if (label !== null) {
 			return {
 				kind: "long-running-command",
 				severity: "notice",
@@ -1243,6 +1480,15 @@ export function analyzeCommand(command: string, cwd: string, depth = 0): Finding
 
 	const { parts, separators, balanced } = splitCommands(stripped);
 
+	const procSub = /(?:^|[;&|\s])(?:sh|bash|zsh|dash|ksh|source|\.)\s+<\(([^)]*)\)/.exec(stripped);
+	if (procSub) {
+		return {
+			kind: "dangerous-command",
+			severity: "dangerous",
+			reason: `"${procSub[1].slice(0, 60)}" runs a shell on a process substitution; the gate cannot read what it will run`,
+		};
+	}
+
 	const piped = analyzePipeToShell(parts, separators);
 	if (piped) return piped;
 
@@ -1251,24 +1497,29 @@ export function analyzeCommand(command: string, cwd: string, depth = 0): Finding
 
 	// 赋值只在它之后才生效：`rm -rf $D/x; D=/tmp/z` 里 rm 看不见 $D，不能拿后面的
 	// 赋值去解析前面的目标（否则 `rm -rf $D/x; D=/tmp/z` 会被当成删 /tmp/z/x）。
+	const rank = (f: Finding): number =>
+		f.hardBlock ? 5 : f.severity === "critical" ? 4 : f.severity === "dangerous" ? 3 : 2;
+	let best: Finding | null = null;
+	const consider = (f: Finding | null) => {
+		if (f && (!best || rank(f) > rank(best))) best = f;
+	};
+
 	let effectiveCwd = cwd;
 	let seen = "";
 	for (let i = 0; i < parts.length; i++) {
 		const part = parts[i];
 		seen += (i > 0 ? separators[i - 1] ?? "" : "") + part;
 		const { literals: vars, tempVars } = scanAssignments(seen);
-		const finding = analyzeSegment(part, effectiveCwd, depth, vars, tempVars);
-		if (finding) return finding;
+		consider(analyzeSegment(part, effectiveCwd, depth, vars, tempVars));
 		const moved = cdTarget(part, effectiveCwd);
 		if (moved !== null) effectiveCwd = moved;
 	}
 
-	const longRunning = analyzeLongRunningCommand(command);
-	if (longRunning) return longRunning;
+	consider(analyzeLongRunningCommand(command));
 
+	if (best) return best;
 	if (!balanced) {
 		return { kind: "unparsed", severity: "notice", reason: "Command has unbalanced quotes; cannot verify it is safe" };
 	}
-
 	return null;
 }

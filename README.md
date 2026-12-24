@@ -39,7 +39,7 @@ pi 会忽略这些多出来的字段在前台执行，曾把子 agent 挂死 1h1
 - 优先级：**进程内 `/gate`/`shift+tab` 覆盖 > 环境变量 > `gate-config.json` > `standard`**（一旦用过 `/gate` 或快捷键，该进程后续不再读 env；新进程仍按 env/文件）
 - 配置文件路径可用 `PI_SAFETY_GATE_CONFIG` 覆盖
 
-模式会显示在输入框下方：`🛡 safety-gate: standard（危险命令弹确认） · shift+tab 切换 /gate 指定`。
+模式会显示在输入框下方（仅模式名）：`🛡 safety-gate: standard`。
 
 由于 Pi 把 `shift+tab` 默认绑给 `app.thinking.cycle` 且禁止扩展覆盖内置键，要在 `~/.pi/agent/keybindings.json` 把 thinking 循环挪到 `ctrl+q`（macOS 上 Option/Alt 组合常被终端当特殊字符，`ctrl+q` 无冲突、无需配置 Option-as-Meta）：
 

@@ -587,7 +587,7 @@ function refreshModeWidget(ctx: ModeUiCtx | undefined): void {
 	const mode = effectiveMode();
 	const color = mode === "yolo" ? "error" : mode === "strict" ? "warning" : "dim";
 	const paint = typeof ui.theme?.fg === "function" ? (text: string) => ui.theme!.fg!(color, text) : (text: string) => text;
-	const line = `${paint(`🛡 safety-gate: ${modeLabel(mode)}`)} ${paint("· shift+tab 切换 /gate 指定")}`;
+	const line = paint(`🛡 safety-gate: ${mode}`);
 	try {
 		ui.setWidget(MODE_WIDGET_KEY, [line], { placement: "belowEditor" });
 	} catch {

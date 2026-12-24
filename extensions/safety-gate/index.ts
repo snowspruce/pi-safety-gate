@@ -464,10 +464,14 @@ export default function (pi: ExtensionAPI) {
 				return undefined;
 			}
 
-			// 2) cwd 内的简单删除改写成「移入废纸篓」：可恢复，就不必问
+			// 2) cwd 内的简单删除改写成「移入废纸篓」：可恢复，就不必问。
+			//    改写会保留同一命令里的其他段（`&& git push --force` 之类），而
+			//    analyzeCommand 只返回第一个 finding（rm 段在前时后面的危险段没机会
+			//    被检查）——所以改写后的整条命令必须重新过一遍规则，仍有风险就不改写、
+			//    交回人工确认。
 			if (finding.rm) {
 				const plan = planTrashRewrite(command, cwd, trashDirFor());
-				if (plan) {
+				if (plan && !analyzeCommand(plan.command, cwd)) {
 					event.input.command = plan.command;
 					logGate(`trash ${plan.targets.join(" ")} -> ${plan.command}`);
 					if (ctx.hasUI) {

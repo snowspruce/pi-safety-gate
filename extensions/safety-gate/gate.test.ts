@@ -10,7 +10,8 @@ gate({ on: (event: string, handler: any) => { handlers[event] = handler; } } as 
 
 const CWD = "/Users/dev/project";
 const ctx = { hasUI: false, cwd: CWD, ui: { notify() {}, confirm: async () => false } };
-const call = (toolName: string, input: any) => handlers.tool_call({ toolName, input }, ctx);
+const callWith = (c: any, toolName: string, input: any) => handlers.tool_call({ toolName, input }, c);
+const call = (toolName: string, input: any) => callWith(ctx, toolName, input);
 
 let passed = 0;
 const failures: string[] = [];
@@ -37,6 +38,42 @@ expect(r5?.block === true, "bg_run_pi_attested 无 UI 应阻断", JSON.stringify
 // 未知工具不拦
 const r6 = await call("bg_status", { taskId: "x" });
 expect(r6 === undefined, "无关工具应放行", JSON.stringify(r6));
+
+// --- UI 路径：废纸篓改写不能被复合命令绕过 ---
+{
+	let confirms = 0;
+	const uiCtx = () => ({
+		hasUI: true, cwd: CWD,
+		ui: { notify() {}, confirm: async () => { confirms++; return false; } },
+	});
+	// 纯 rm -rf（cwd 内）改写为移入废纸篓，不弹确认、直接放行
+	confirms = 0;
+	const okInput = { command: "rm -rf dist" };
+	const okRes = await callWith(uiCtx(), "bash", okInput);
+	expect(okRes === undefined, "纯 rm 应改写后放行", JSON.stringify(okRes));
+	expect(okInput.command.includes("mv --") && !okInput.command.startsWith("rm "),
+		"纯 rm 命令应被改写为 mv", okInput.command);
+	expect(confirms === 0, "纯 rm 改写不应弹确认", String(confirms));
+	// rm 段在前 + 后段是危险命令：不能自动改写放行，必须走确认（这里 confirm=false → 拦）
+	for (const cmd of ["rm -rf dist && git push --force",
+		"rm -rf build && git reset --hard",
+		"rm -rf tmp && chmod -R 777 /usr"]) {
+		confirms = 0;
+		const input = { command: cmd };
+		const res = await callWith(uiCtx(), "bash", input);
+		expect(res?.block === true, "复合危险命令应被拦截: " + cmd, JSON.stringify(res));
+		expect(confirms > 0, "复合危险命令应弹确认: " + cmd, String(confirms));
+		expect(input.command === cmd, "复合危险命令不应被改写: " + cmd, input.command);
+	}
+	// rm 段在前 + 后段普通命令：仍然自动改写并放行
+	confirms = 0;
+	const safeInput = { command: "rm -rf dist && npm run build" };
+	const safeRes = await callWith(uiCtx(), "bash", safeInput);
+	expect(safeRes === undefined, "安全复合命令应改写放行", JSON.stringify(safeRes));
+	expect(safeInput.command.includes("mv --") && safeInput.command.includes("npm run build"),
+		"安全复合命令应保留后段并改写 rm", safeInput.command);
+	expect(confirms === 0, "安全复合命令不应弹确认", String(confirms));
+}
 
 console.log(`通过 ${passed}，失败 ${failures.length}`);
 if (failures.length > 0) {

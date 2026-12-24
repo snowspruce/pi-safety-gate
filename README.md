@@ -14,7 +14,7 @@ pi 扩展：在 `tool_call` 上拦截危险 bash 命令与受保护路径写入�
 |---|---|---|
 | `critical` | 出 cwd、≥2 个目标、通配符、系统级目录、单目标 ≥20 项 | 列目标清单 + 两次确认（终端或 Kindle 任一通道） |
 | `dangerous` | 语义明确的破坏：强推、`reset --hard`、提权、写裸设备、脚本落地再执行、管道进 shell、内联破坏性代码 | 一次确认；能改写成移入废纸篓则不打扰 |
-| `notice` | 只是无法核验（引号不闭合） | 只通知，不拦 |
+| `notice` | 无法核验（引号不闭合）/仅提示（git branch -D 是 informational）；常驻进程是 long-running-command | 见上方模式表：standard+UI 只通知；strict 与无 UI 对 unparsed 阻断 |
 | `protected-path` | `write`/`edit` 写受保护路径 | 直接阻断，无确认框 |
 | `long-running-command` | 前台运行常驻进程（`npm run dev`、`vite`（排除 `vite build/preview`）、`python -m http.server`、`python3 [-u] … fixture.py`、`node [--watch] server.js`、`tail -f/--follow`、`tsc --watch`、`docker compose up` 未 `-d/--detach` 等，按 segment token 判定不误伤 `cat vite.config.ts`） | standard：有 UI 弹确认（提示优先 `bg_run`），无 UI 直接阻断；strict：一律阻断；`bg_run` 本身放行；已 `&` 后台化或 `timeout` 包裹的不拦 |
 | `informational` | 只是提示（如 `git branch -D`） | standard 提示放行；strict 阻断；yolo 放行 |
@@ -35,8 +35,8 @@ pi 会忽略这些多出来的字段在前台执行，曾把子 agent 挂死 1h1
 切换方式：
 - 快捷键：`shift+tab` 循环 `standard → strict → yolo → standard`（需要把 Pi 内置的 `app.thinking.cycle` 挪开，见下）
 - 斜杠命令：`/gate`（查看当前模式）、`/gate standard | strict | yolo`（写 `~/.pi/eink/gate-config.json` 并对当前进程生效）
-- 环境变量：`PI_SAFETY_GATE_MODE=standard|strict|yolo`（优先级最高，例如 `PI_SAFETY_GATE_MODE=yolo pi -p ...`）
-- 优先级：环境变量 > `gate-config.json` > `standard`
+- 环境变量：`PI_SAFETY_GATE_MODE=standard|strict|yolo`（`PI_SAFETY_GATE_MODE=yolo pi -p ...`）
+- 优先级：**进程内 `/gate`/`shift+tab` 覆盖 > 环境变量 > `gate-config.json` > `standard`**（一旦用过 `/gate` 或快捷键，该进程后续不再读 env；新进程仍按 env/文件）
 - 配置文件路径可用 `PI_SAFETY_GATE_CONFIG` 覆盖
 
 模式会显示在输入框下方：`🛡 safety-gate: standard（危险命令弹确认） · shift+tab 切换 /gate 指定`。
@@ -102,6 +102,7 @@ mkdir -p '~/.pi/eink/trash/<timestamp>' && mv -- dist '~/.pi/eink/trash/<timesta
 
 - 只对 `dangerous` 生效；`critical`、受保护路径、以及**所有 `rm` 类 finding（含混合废纸篓目标）** 永不自动放行
 - **`allowUntil` 必填**：缺失/非法/过期都视为过期（allow 整体不生效）；`deny`/`denyPaths`/`disableYolo` 不受 `allowUntil` 影响
+- `deny`/`denyPaths` 在 yolo 下也生效；`bg_run{isAgent:true}` 也先过 deny、凭据 hardBlock 与 yolo 的 critical 边界，再走 background-agent 的确认/放行
 - `allowUntil` 过期后整个文件失效，忘了撤也不会永久敞开
 - 每次放行写一行到 `~/.pi/eink/gate.log`，回来可逐条核对
 - 文件缺失或 JSON 损坏等同于不存在，不静默放行

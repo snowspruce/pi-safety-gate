@@ -86,7 +86,7 @@ const EINK_CREDENTIAL_FILES = new Set([
 ]);
 
 /** 最近的存在的祖先做 realpath 再拼剩余段：目标不存在时也能拆穿目录穿越/符号链接。 */
-function resolveRealPath(abs: string): string {
+export function resolveRealPath(abs: string): string {
 	try {
 		return realpathSync(abs);
 	} catch {
@@ -365,7 +365,7 @@ function redirectTargets(tokens: string[]): string[] {
 }
 
 /** wrapper 会掩盖真正的命令名，需要剥掉后继续解析。 */
-const WRAPPERS = new Set(["command", "builtin", "env", "nohup", "nice", "time", "stdbuf", "exec", "setsid", "ionice"]);
+const WRAPPERS = new Set(["command", "builtin", "env", "nohup", "nice", "time", "stdbuf", "exec", "setsid", "ionice", "timeout", "gtimeout"]);
 const ELEVATORS = new Set(["sudo", "doas", "su", "runas", "pkexec"]);
 const SHELLS = new Set(["sh", "bash", "zsh", "dash", "ksh", "fish", "source", "."]);
 const INTERPRETERS = new Set(["python", "python2", "python3", "node", "perl", "ruby", "php", "bun", "deno"]);
@@ -376,7 +376,6 @@ const FILESYSTEM_DESTROYERS = new Set([
 	"fdisk",
 	"parted",
 	"shred",
-	"diskutil",
 	"shutdown",
 	"reboot",
 	"halt",
@@ -422,11 +421,32 @@ export function collectWriteTargets(command: string, args: string[], tokens: str
 		case "cp":
 		case "mv":
 		case "install":
-		case "rsync":
 		case "ln":
 			// 源和目标都可能触及凭据/受保护路径（`mv ~/.pi/agent/auth.json /tmp/a`），都要检查
 			targets.push(...positional);
 			break;
+		case "rsync": {
+			// 跳过取值 flag 的值（--exclude node_modules 里的 node_modules 不是路径）
+			const VALUE_FLAGS = new Set([
+				"--exclude", "--include", "--filter", "--exclude-from", "--include-from",
+				"-e", "--rsh", "-f", "--chmod", "--chown", "-T", "--temp-dir",
+				"--log-file", "--password-file", "-B", "--block-size", "--bwlimit", "--max-size", "--min-size",
+			]);
+			const skipped = new Set<number>();
+			for (let i = 0; i < args.length - 1; i += 1) {
+				if (VALUE_FLAGS.has(args[i])) skipped.add(i + 1);
+			}
+			const posIdx: string[] = [];
+			let argCursor = 0;
+			for (let i = 0; i < args.length; i += 1) {
+				if (args[i].startsWith("-")) continue;
+				if (skipped.has(i)) continue;
+				posIdx.push(args[i]);
+			}
+			void argCursor;
+			targets.push(...posIdx);
+			break;
+		}
 		case "rm":
 		case "rmdir":
 		case "shred":
@@ -439,9 +459,25 @@ export function collectWriteTargets(command: string, args: string[], tokens: str
 				hasExactFlag(args, "-i", "--in-place") ||
 				args.some((a) => /^-[a-zA-Z]*i/.test(a) || a.startsWith("--in-place"));
 			if (inPlace) {
-				// 第一个位置参数是脚本/代码（macOS 的 `sed -i ''` 还会多一个空串），后面才是文件
+				// 脚本来自 -e/-f/--expression 时，位置参数全是文件；
+				// 否则第一个位置参数是脚本（macOS `sed -i ''` 还会多一个空串）
+				const exprValueIdx = new Set<number>();
+				for (let i = 0; i < args.length; i += 1) {
+					if (["-e", "-f", "--expression", "--file"].includes(args[i]) && args[i + 1] !== undefined) {
+						exprValueIdx.add(i + 1);
+					}
+				}
+				const hasExprFlag =
+					args.some((a) => ["-e", "-f", "--expression", "--file"].includes(a) || a.startsWith("--expression=") || a.startsWith("--file=")) || exprValueIdx.size > 0;
 				const nonEmpty = positional.filter((arg) => arg !== "");
-				targets.push(...nonEmpty.slice(1));
+				if (nonEmpty.length <= 1) {
+					targets.push(...nonEmpty);
+				} else if (hasExprFlag) {
+					const exprValues = new Set([...exprValueIdx].map((i) => args[i]));
+					targets.push(...nonEmpty.filter((arg) => !exprValues.has(arg)));
+				} else {
+					targets.push(...nonEmpty.slice(1));
+				}
 			}
 			break;
 		}
@@ -682,10 +718,11 @@ function analyzePermissions(command: string, args: string[], cwd: string): Findi
 	if (!worldWritable) return null;
 	const positional = args.filter((a) => !a.startsWith("-"));
 	const systemTarget = positional.some((raw) => {
-		if (/^[0-7]{3,4}$/.test(raw) || /^[augo+=-]/.test(raw)) return false; // 模式串，不是路径
+		if (/^[0-7]{3,4}$/.test(raw) || /^[augo=+-]/.test(raw)) return false; // 模式串，不是路径
 		const expanded = expandHome(raw);
 		const abs = normalize(isAbsolute(expanded) ? expanded : resolve(cwd, expanded));
-		return abs === sep || isDangerousRoot(raw) || DANGEROUS_ROOT_PREFIX.test(abs) || abs === homedir();
+		// 只认显式的系统级/根/home 目标；cwd 下的相对路径（含 /Users/... 下的项目文件）不算系统目录
+		return abs === sep || abs === homedir() || isDangerousRoot(raw);
 	});
 	return {
 		kind: "dangerous-command",
@@ -748,6 +785,12 @@ function extractPayload(command: string, args: string[]): string | null {
 	if (INTERPRETERS.has(command)) {
 		// `perl -pi -e 's/a/b/' file` 是原地改文件：交给写入目标检查，不能当内联载荷吞掉
 		if (command === "perl" && args.some((a) => /^-[a-zA-Z]*i/.test(a) || a.startsWith("--in-place"))) return null;
+		// `deno eval <code>`（跳过 eval 前的 flags）
+		if (command === "deno") {
+			let i = 0;
+			while (i < args.length && args[i].startsWith("-")) i++;
+			if (args[i] === "eval" && args[i + 1] !== undefined) return args.slice(i + 1).join(" ");
+		}
 		const flags = command === "php" ? ["-c", "-e", "-r"] : ["-c", "-e", "--eval"];
 		const index = args.findIndex((a) => flags.includes(a) || /^-e.+/.test(a) || /^--eval=/.test(a));
 		if (index >= 0 && args[index + 1] !== undefined) return args.slice(index + 1).join(" ");
@@ -779,7 +822,7 @@ function extractPayload(command: string, args: string[]): string | null {
  * 不要把 `node -e 'console.log(1)'` 这种日常命令也变成确认框。
  */
 const DESTRUCTIVE_INLINE_CODE =
-	/(rmSync|rmdirSync|unlinkSync|truncateSync|shutil\.rmtree|os\.remove|os\.rmdir|os\.unlink|os\.system|subprocess\.(run|call|Popen|check_output)|child_process|execSync|spawnSync|Deno\.remove|process\.exit)/;
+	/(rmSync|rmdirSync|unlinkSync|truncateSync|shutil\.rmtree|os\.remove|os\.rmdir|os\.unlink|os\.system|subprocess\.(run|call|Popen|check_output)|child_process|execSync|spawnSync|Deno\.remove|process\.exit|\bsystem\s*\(|\bunlink\s*\(|FileUtils\.rm_r|File\.(delete|unlink))/;
 
 /**
  * `CH="/Applications/.../Chrome"` 之后 `"$CH"` 是常见写法（agent 尤其爱用），
@@ -805,7 +848,7 @@ function scanAssignments(command: string): { literals: Map<string, string>; temp
 		}
 		let value = raw.replace(/^["']|["']$/g, "");
 		// `$HOME` 是已知常量，先展开；展开后还带 `$`/反引号才放弃
-		value = value.replace(/^\$\{?HOME\}?/, homedir());
+		value = value.replace(/^\$\{?HOME\}?(?![A-Za-z0-9_])/, homedir());
 		if (value === "" || /[$`]/.test(value)) continue;
 		literals.set(name, value);
 	}
@@ -834,7 +877,9 @@ function resolveLiteral(token: string, vars: Map<string, string>): string {
 	const resolved = resolveVar(token, vars) ?? expandLeadingVar(token, vars);
 	if (resolved !== null) return resolved;
 	// `$HOME` / `${HOME}` 是已知常量
-	return token.replace(/\$\{?HOME\}?/g, homedir());
+	return token
+		.replace(/\$\{?HOME\}?(?![A-Za-z0-9_])/g, homedir())
+		.replace(/\$\{?TMPDIR\}?(?![A-Za-z0-9_])/g, tmpdir());
 }
 
 /** `$D/profiles/x` → 用 `D=` 的字面量值展开前缀；解析不了返回 null。 */
@@ -879,12 +924,28 @@ function analyzeSegment(
 	let args = tokens.slice(index + 1);
 	if (head === undefined) return null;
 
-	// 剥掉 wrapper，露出真正的命令名
+	// 剥掉 wrapper，露出真正的命令名（含取值 flag 与 timeout 的时长参数）
 	let guard = 0;
 	while (WRAPPERS.has(basenameOf(head).toLowerCase()) && guard++ < 8) {
+		const w = basenameOf(head).toLowerCase();
 		let skip = 0;
-		if (basenameOf(head).toLowerCase() === "env") {
+		if (w === "env") {
 			while (skip < args.length && (ASSIGNMENT.test(args[skip]) || args[skip].startsWith("-"))) skip++;
+		} else if (w === "nice") {
+			while (skip < args.length && args[skip].startsWith("-")) {
+				const flag = args[skip];
+				skip++;
+				if (flag === "-n" || flag === "--adjustment") skip++;
+			}
+		} else if (w === "timeout" || w === "gtimeout") {
+			while (skip < args.length && args[skip].startsWith("-")) {
+				const flag = args[skip];
+				skip++;
+				if (["-s", "--signal", "-k", "--kill-after"].includes(flag)) skip++;
+			}
+			skip++; // duration
+		} else {
+			while (skip < args.length && args[skip].startsWith("-")) skip++;
 		}
 		if (skip >= args.length) return null;
 		head = args[skip];
@@ -1019,7 +1080,7 @@ function analyzeSegment(
 	if (FILESYSTEM_DESTROYERS.has(command) || command.startsWith("mkfs.") || command.startsWith("newfs_")) {
 		return { kind: "dangerous-command", severity: "critical", reason: `"${command}" can destroy a filesystem or the host` };
 	}
-	if (command === "diskutil" && args.some((a) => /^(erase|reformat|deleteVolume|apfs)/i.test(a))) {
+	if (command === "diskutil" && args.some((a) => /^(erase|reformat|deleteVolume|apfs|zeroDisk|randomDisk|secureErase)/i.test(a))) {
 		return { kind: "dangerous-command", severity: "critical", reason: `"${command} ${args[0]}" erases a volume` };
 	}
 
@@ -1217,11 +1278,11 @@ function analyzeWriteThenRun(parts: string[], command: string, cwd: string, dept
 		const head = basenameOf(tokens[index] ?? "").toLowerCase();
 		const args = tokens.slice(index + 1);
 
-		if ((SHELLS.has(head) || INTERPRETERS.has(head)) && written.size > 0) {
-			// 目标可能是位置参数，也可能是 `< file` / `<<< file` 的重定向参数
+		if (SHELLS.has(head) || INTERPRETERS.has(head)) {
+			// 目标可能是位置参数，也可能是 `< file` 的重定向参数
 			const positional = args.filter((arg) => !arg.startsWith("-") && !["<", "<<<", "<<", ">", ">>"].includes(arg));
 			const target = positional.find((arg) => written.has(canonicalPathForMatch(arg)));
-			if (target !== undefined) {
+			if (target !== undefined && written.size > 0) {
 				// heredoc 写出来的脚本内容就在命令文本里：分析它，只有真的有风险才拦
 				const body = bodies.get(canonicalPathForMatch(target));
 				if (body !== undefined && depth < 3) {
@@ -1242,8 +1303,9 @@ function analyzeWriteThenRun(parts: string[], command: string, cwd: string, dept
 					reason: `Writes a script and then runs it in the same command ("${target}"); the gate cannot read what it contains`,
 				};
 			}
-			// `sh < /tmp/x.sh`：重定向进来的脚本不是前面刚写的也读不到内容
-			if (args.includes("<") && positional.length >= 0 && args[args.indexOf("<") + 1] !== undefined) {
+			// `sh < /tmp/x.sh`：重定向进来的脚本内容读不到（不论是不是前面刚写的）
+			const lt = args.indexOf("<");
+			if (lt >= 0 && args[lt + 1] !== undefined) {
 				return {
 					kind: "dangerous-command",
 					severity: "dangerous",
@@ -1280,16 +1342,6 @@ function heredocBodies(command: string): Map<string, string> {
 		}
 	}
 	return bodies;
-}
-
-/** 把「不是 shell 语法」造成的噪音和真正的风险区分开。 */
-function isUnverifiableNoise(finding: Finding): boolean {
-	return (
-		finding.kind === "unparsed" ||
-		finding.reason.includes("cannot verify") ||
-		finding.reason.includes("variable expansion") ||
-		finding.reason.includes("too deep")
-	);
 }
 
 function analyzeForkBomb(command: string): Finding | null {
@@ -1346,10 +1398,8 @@ const LONG_RUNNING_PY_MODULES = new Set(["http.server", "SimpleHTTPServer"]);
 /** 单个 segment 是否已经后台化/有界（只影响这一段）。 */
 function segmentIsBoundedOrBackgrounded(segment: string): boolean {
 	const trimmed = segment.trim();
-	if (/&\s*$/.test(trimmed)) return true; // 已用 & 放后台
+	// `&` 与 `|` 已在 splitCommands 里切成分隔符，这里只处理段内写法（nohup 等）
 	if (/\bnohup\b/.test(trimmed)) return true;
-	if (/\|\s*(head|tail\s+-n)\b/.test(trimmed)) return true;
-	if (/\b(timeout|gtimeout)\s+\d/.test(trimmed)) return true;
 	return false;
 }
 
@@ -1393,7 +1443,16 @@ function longRunningLabelForSegment(segment: string): string | null {
 	}
 
 	if (["npm", "pnpm", "yarn", "bun"].includes(head)) {
-		const words = args.filter((a) => !a.startsWith("-"));
+		const VALUE_FLAGS = new Set(["--prefix", "-C", "--workspace", "-w", "--filter", "-F", "--dir"]);
+		const words: string[] = [];
+		for (let wi = 0; wi < args.length; wi += 1) {
+			const a = args[wi];
+			if (a.startsWith("-")) {
+				if (VALUE_FLAGS.has(a)) wi += 1;
+				continue;
+			}
+			words.push(a);
+		}
 		const script = words[0] === "run" ? words[1] : words[0];
 		if (script && /^(dev|serve|watch|storybook)(:.*)?$/.test(script)) return `${head} ${script}`;
 		return null;
@@ -1409,7 +1468,8 @@ function longRunningLabelForSegment(segment: string): string | null {
 		return null;
 	}
 	if (["tsc", "jest", "vitest", "webpack", "tailwindcss"].includes(head)) {
-		if (args.includes("--watch") || args.includes("-w")) return `${head} --watch`;
+		if (args.includes("--watch") || args.includes("--watchAll")) return `${head} --watch`;
+		if (head === "tsc" && args.includes("-w")) return "tsc --watch";
 		return null;
 	}
 	if (/^python[0-9.]*$/.test(head)) {
@@ -1446,7 +1506,7 @@ function longRunningLabelForSegment(segment: string): string | null {
 		if (args.includes("up") && !args.includes("-d") && !args.includes("--detach")) return "docker compose up";
 		return null;
 	}
-	if (head === "tail" && (args.includes("-f") || args.some((a) => /^-[a-zA-Z]*f[a-zA-Z]*$/.test(a)) || args.includes("--follow"))) {
+	if (head === "tail" && (args.includes("-f") || args.includes("-F") || args.some((a) => /^-[a-zA-Z]*[fF][a-zA-Z]*$/.test(a)) || args.some((a) => /^--follow(=|$)/.test(a)))) {
 		return "tail -f";
 	}
 	if (head === "watch") return "watch";
@@ -1456,8 +1516,13 @@ function longRunningLabelForSegment(segment: string): string | null {
 }
 
 export function analyzeLongRunningCommand(command: string): Finding | null {
-	const { parts } = splitCommands(stripHeredocs(command));
-	for (const part of parts) {
+	const { parts, separators } = splitCommands(stripHeredocs(command));
+	for (let i = 0; i < parts.length; i += 1) {
+		const part = parts[i];
+		// 已用 `&` 放后台，或紧接 `| head` / `| tail -n` 截断流：这一段的常驻不算阻塞
+		if (separators[i] === "&") continue;
+		const next = parts[i + 1]?.trim() ?? "";
+		if (separators[i] === "|" && /^(head|tail\s+-n)\b/.test(next)) continue;
 		const label = longRunningLabelForSegment(part);
 		if (label !== null) {
 			return {
@@ -1480,29 +1545,31 @@ export function analyzeCommand(command: string, cwd: string, depth = 0): Finding
 
 	const { parts, separators, balanced } = splitCommands(stripped);
 
-	const procSub = /(?:^|[;&|\s])(?:sh|bash|zsh|dash|ksh|source|\.)\s+<\(([^)]*)\)/.exec(stripped);
+	// 赋值只在它之后才生效：`rm -rf $D/x; D=/tmp/z` 里 rm 看不见 $D，不能拿后面的
+	// 赋值去解析前面的目标（否则 `rm -rf $D/x; D=/tmp/z` 会被当成删 /tmp/z/x）。
+	// 常驻命令按危险级参与聚合，避免被 informational 遮住（`git branch -D && npm run dev`）
+	const rank = (f: Finding): number =>
+		f.hardBlock ? 5 : f.severity === "critical" ? 4 : f.severity === "dangerous" ? 3 : f.kind === "long-running-command" ? 3 : 2;
+	let best: Finding | null = null;
+	let anyRm = false;
+	const consider = (f: Finding | null) => {
+		if (!f) return;
+		if (f.rm || f.rmTouched) anyRm = true;
+		if (!best || rank(f) > rank(best)) best = f;
+	};
+
+	// 进程替换 `bash <(…)`：/bin/bash、无空格写法也要命中
+	const procSub = /(?:^|[;&|\s])(?:\/[^\s]*\/)?(?:sh|bash|zsh|dash|ksh|source|\.)\s*<\(([^)]*)\)/.exec(stripped);
 	if (procSub) {
-		return {
+		consider({
 			kind: "dangerous-command",
 			severity: "dangerous",
 			reason: `"${procSub[1].slice(0, 60)}" runs a shell on a process substitution; the gate cannot read what it will run`,
-		};
+		});
 	}
 
-	const piped = analyzePipeToShell(parts, separators);
-	if (piped) return piped;
-
-	const writeThenRun = analyzeWriteThenRun(parts, command, cwd, depth);
-	if (writeThenRun) return writeThenRun;
-
-	// 赋值只在它之后才生效：`rm -rf $D/x; D=/tmp/z` 里 rm 看不见 $D，不能拿后面的
-	// 赋值去解析前面的目标（否则 `rm -rf $D/x; D=/tmp/z` 会被当成删 /tmp/z/x）。
-	const rank = (f: Finding): number =>
-		f.hardBlock ? 5 : f.severity === "critical" ? 4 : f.severity === "dangerous" ? 3 : 2;
-	let best: Finding | null = null;
-	const consider = (f: Finding | null) => {
-		if (f && (!best || rank(f) > rank(best))) best = f;
-	};
+	consider(analyzePipeToShell(parts, separators));
+	consider(analyzeWriteThenRun(parts, command, cwd, depth));
 
 	let effectiveCwd = cwd;
 	let seen = "";
@@ -1517,7 +1584,10 @@ export function analyzeCommand(command: string, cwd: string, depth = 0): Finding
 
 	consider(analyzeLongRunningCommand(command));
 
-	if (best) return best;
+	if (best) {
+		// 任何一段含 rm 都要把 rmTouched 挂到最终 finding 上（allow 规则不得放行 rm）
+		return anyRm && !best.rmTouched ? { ...best, rmTouched: true } : best;
+	}
 	if (!balanced) {
 		return { kind: "unparsed", severity: "notice", reason: "Command has unbalanced quotes; cannot verify it is safe" };
 	}

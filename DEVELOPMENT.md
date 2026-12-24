@@ -96,3 +96,9 @@ package 不会被已在运行的会话的 `/reload` 纳入（实测同一个 ses
 - P1：`$HOME`/未知变量写目标 → critical（yolo 也拦）；`sudo/doas/su/pkexec` 递归分析内层命令；`chmod/chown` 命中系统/home 目录 → critical；dd 设备 / mkfs / diskutil / 设备写入 → critical；删除 `~/.pi/agent`、`~/.pi/eink` 等受保护根 → hardBlock；门禁自身状态文件（allow_ips/gate-config/gate-policy/bridges/pending/answer）加入凭据集；`source`/`.`/`<<<`/进程替换/heredoc 写脚本再执行（含 Python 内联破坏代码）纳入；`curl | env sh` 剥 wrapper；废纸篓改写拒绝 cd 出原始 cwd 且不自动改写 critical；常驻命令改为按 segment token 判定（修 `cat vite.config.ts` 误报，补 `python3 -u …`、`tail --follow` 等漏报）。
 - 行为：unparsed 在 strict / 无 UI 下阻断；`allow` 规则排除 `rmTouched`（混合废纸篓目标）；`allowUntil` 必填；`disableYolo` 对 widget/命令生效；`writeMode` 用进程内覆盖，不再改 `process.env`；配置损坏退回 strict 并记日志；`bg_run isAgent:true` 与 `bg_run_pi_attested` 同档；桥接通道也有 90s 超时且无 UI 不再永不 settle；`powershell` 纳入规则；`logGate` 转义换行并支持 `PI_SAFETY_GATE_LOG`。
 - 测试：rules 258 → 258（更新分级断言）+ gate 63 → 71（测试隔离 + 一轮修复回归用例）。
+
+## 2026-12-25 复审二轮修复
+
+- `analyzeCommand`：早返回（进程替换/管道进 shell/写脚本再执行）改为进入聚合 `consider`，不再绕过 hardBlock/critical；聚合时合并 `rmTouched`（打平也不丢）；`long-running-command` 参与 rank（避免被 informational 盖住）；常驻命令的 `&`/`| head` 豁免改用 splitCommands 的 separators；`deno eval` 接 extractPayload；`diskutil` 移出 destroyers（只读 list 不再 critical，erase* 才 critical）；chmod 仅对显式系统根/home 判 critical；sed/perl `-i` 脚本粘连与 `-e` 值处理；rsync 取值 flag 跳过；`bash < file` 移出 written 分支；wrapper 支持 nice -n/timeout 时长；`$TMPDIR` 展开；`$HOME` 词边界；进程替换支持 /bin/bash 与无空格；常驻命令修 npm --prefix/tail -F/jest -w。
+- `index.ts`：`bg_run{isAgent:true}` 先 deny → hardBlock → yolo critical 再 background-agent（label 带 command）；`denyPaths` 对相对/cwd/realpath 全候选匹配；`policyHit` 用已加载 policy 并排除 long-running；`EINK_GATE_TIMEOUT_MS` 校验；Kindle 提示秒数用 min(REMOTE, TERMINAL)；protected-path 写入阻断与 background no-UI 阻断记 gate.log；头部注释与新矩阵同步。
+- 测试：rules 278、gate 75（新增 20 项回归断言与 bg_run/denyPaths/损坏配置用例）。

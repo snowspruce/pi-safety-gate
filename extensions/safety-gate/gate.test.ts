@@ -3,7 +3,7 @@
  * bg_run 自己 spawn shell、不走 bash 工具，必须和 bash 走同一套规则；
  * 启动子 Pi 的 bg_run_pi_attested 无 UI 一律阻断。
  */
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -15,6 +15,7 @@ process.env.PI_SAFETY_GATE_LOG = join(TEST_DIR, "gate.log");
 delete process.env.PI_SAFETY_GATE_MODE;
 
 const gateMod = await import("./index.ts");
+const realpathSyncSafe = (p: string) => { try { return realpathSync(p); } catch { return p; } };
 const gate = gateMod.default;
 const currentMode = gateMod.currentMode;
 const resetModeOverride = gateMod.resetModeOverrideForTests;
@@ -336,6 +337,49 @@ expect(r9?.block === true && /bg_run/.test(String(r9?.reason)), "bash 带 bg_run
 	process.env.PI_SAFETY_GATE_MODE = "standard";
 	const bgAgent = await call("bg_run", { name: "agent", command: "pi -p 'do x'", isAgent: true });
 	expect(bgAgent?.block === true, "bg_run isAgent:true 无 UI 应阻断", JSON.stringify(bgAgent));
+
+	resetModeOverride();
+	if (prevEnv === undefined) delete process.env.PI_SAFETY_GATE_MODE; else process.env.PI_SAFETY_GATE_MODE = prevEnv;
+	if (prevCfg === undefined) delete process.env.PI_SAFETY_GATE_CONFIG; else process.env.PI_SAFETY_GATE_CONFIG = prevCfg;
+	if (prevPolicy === undefined) delete process.env.PI_SAFETY_GATE_POLICY; else process.env.PI_SAFETY_GATE_POLICY = prevPolicy;
+	rmSync(dir, { recursive: true, force: true });
+}
+
+
+// --- 复审 P1：bg_run isAgent 的 deny/critical 优先，denyPaths realpath，配置损坏 → strict ---
+{
+	const prevEnv = process.env.PI_SAFETY_GATE_MODE;
+	const prevCfg = process.env.PI_SAFETY_GATE_CONFIG;
+	const prevPolicy = process.env.PI_SAFETY_GATE_POLICY;
+	const dir = mkdtempSync(join(tmpdir(), "gate-regress2-"));
+	process.env.PI_SAFETY_GATE_CONFIG = join(dir, "gate-config.json");
+	process.env.PI_SAFETY_GATE_POLICY = join(dir, "gate-policy.json");
+	process.env.PI_SAFETY_GATE_MODE = "yolo";
+	resetModeOverride();
+	const yA = await call("bg_run", { name: "x", command: "rm -rf /", isAgent: true });
+	expect(yA?.block === true, "yolo 下 bg_run isAgent:true + rm -rf / 仍应阻断", JSON.stringify(yA));
+	writeFileSync(process.env.PI_SAFETY_GATE_POLICY, JSON.stringify({
+		deny: [{ commandRe: "^git push --force" }],
+	}));
+	const yB = await call("bg_run", { name: "x", command: "git push --force origin main", isAgent: true });
+	expect(yB?.block === true && /deny rule/.test(String(yB?.reason)), "yolo 下 bg_run isAgent:true 仍受 deny 规则约束", JSON.stringify(yB));
+
+	// denyPaths 支持相对路径 + 软链接真实路径
+	const repo = realpathSyncSafe(dir);
+	writeFileSync(process.env.PI_SAFETY_GATE_POLICY, JSON.stringify({ denyPaths: [repo + "/secret/"] }));
+	process.env.PI_SAFETY_GATE_MODE = "standard";
+	const secretDir = join(repo, "secret");
+	mkdirSync(secretDir, { recursive: true });
+	const link = join(repo, "link");
+	try { symlinkSync(secretDir, link); } catch { /* ignore */ }
+	const d = await callWith({ hasUI: false, cwd: repo, ui: { notify() {}, confirm: async () => false } }, "write", { path: "link/x.txt" });
+	expect(d?.block === true && /deny rule/.test(String(d?.reason)), "denyPaths 应匹配相对路径的真实路径", JSON.stringify(d));
+
+	// 配置损坏 → strict（日志记录 + fail-closed）
+	writeFileSync(process.env.PI_SAFETY_GATE_CONFIG, "{not json");
+	delete process.env.PI_SAFETY_GATE_MODE;
+	resetModeOverride();
+	expect(currentMode() === "strict", "损坏的 gate-config 应退回 strict", currentMode());
 
 	resetModeOverride();
 	if (prevEnv === undefined) delete process.env.PI_SAFETY_GATE_MODE; else process.env.PI_SAFETY_GATE_MODE = prevEnv;

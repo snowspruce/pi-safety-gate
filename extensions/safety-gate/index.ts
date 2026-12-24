@@ -5,11 +5,15 @@
  *   1. 危险 bash 命令 —— rm -rf / 提权 / 强制推送 / 磁盘写入 / 管道执行远程代码 …
  *   2. 敏感路径写入 —— .env / .git/ / node_modules/ / 私钥 / pi 凭据
  *
- * 策略：
- *   - write/edit 命中受保护路径 → 直接阻断（无覆盖入口）
- *   - bash 命中任一规则 → 有 UI 时弹确认，无 UI（-p / --mode json）时一律阻断
- *   - bash 仅因引号不闭合而未命中规则（unparsed）→ 只提示放行，不打断
- *     （rules 对残缺引号内的片段仍逐段检查，所以危险命令不会因此漏掉）
+ * 策略（按评估顺序）：
+ *   - deny 规则 / 凭据与受保护根写入（hardBlock）→ 所有模式直接阻断（含 yolo）
+ *   - yolo：跳过确认，但 critical 级别（rm -rf /、磁盘破坏、sudo rm -rf / 等）仍阻断
+ *   - informational（如 git branch -D）→ standard 提示放行；strict 阻断
+ *   - strict → 命中规则一律阻断，不确认、不废纸篓改写
+ *   - unparsed（引号不闭合等）→ standard 且有 UI 时提示放行；strict / 无 UI 阻断（fail-closed）
+ *   - write/edit 命中受保护路径 → standard/strict 直接阻断（yolo 下仅凭据/deny 阻断）
+ *   - bash/bg_run/powershell 其余命中 → 有 UI 弹确认；无 UI 阻断；safety-gate 预授权与 cwd 内 rm 废纸篓改写仍放行
+ *   - bg_run_pi_attested / bg_run{isAgent:true} → strict 阻断、yolo 放行并留痕、standard 弹确认
  *   - pi-background-tasks 的 bg_run 也自己 spawn shell、不走 bash 工具 → 走同一套规则；
  *     bg_run_pi_attested 会起可调用工具的子 Pi 进程、参数无法静态核验 → 一律确认
  *
@@ -21,11 +25,11 @@
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { appendFileSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
-import { analyzeCommand, findProtectedPath, isCredentialTarget, planTrashRewrite, type Finding } from "./rules.ts";
+import { dirname, join, isAbsolute, normalize } from "node:path";
+import { analyzeCommand, findProtectedPath, isCredentialTarget, planTrashRewrite, resolveRealPath, type Finding } from "./rules.ts";
 
 const EINK_DIR = join(homedir(), ".pi/eink");
 const BRIDGES_FILE = join(EINK_DIR, "bridges.json");
@@ -37,7 +41,8 @@ const REMOTE_TIMEOUT_MS = 120_000;
  * 没有它的话，人不在电脑前时工具调用会永远挂着，整个会话卡死在这一步；
  * 按拒绝处理则只是这一条命令失败，可以把工作留给下一次。
  */
-const TERMINAL_TIMEOUT_MS = Number(process.env.EINK_GATE_TIMEOUT_MS ?? 90_000);
+const TERMINAL_TIMEOUT_RAW = Number(process.env.EINK_GATE_TIMEOUT_MS);
+const TERMINAL_TIMEOUT_MS = Number.isFinite(TERMINAL_TIMEOUT_RAW) && TERMINAL_TIMEOUT_RAW > 0 ? TERMINAL_TIMEOUT_RAW : 90_000;
 /** 删除在这里变成「移动」，留出回头路。 */
 const TRASH_ROOT = join(EINK_DIR, "trash");
 /** 离开前预授权：见 README / gate.log。 */
@@ -226,21 +231,24 @@ function denyHit(command: string, policy: GatePolicyFile): string | null {
 }
 
 function denyPathHit(path: string, policy: GatePolicyFile, cwd?: string): string | null {
-	// 原始串、展开 ~ 后的绝对路径、真实路径都试一遍，避免 `~` 与绝对路径写法漏匹配
+	// 原始串、展开 ~ 后的绝对路径、cwd 相对解析、真实路径（拆穿软链接）都试一遍
 	const candidates = new Set<string>([path]);
-	if (cwd && !path.startsWith("/")) {
-		const abs = join(cwd, path);
-		candidates.add(abs);
+	let absPath: string | null = null;
+	if (!isAbsolute(path) && cwd) {
+		absPath = join(cwd, path);
+		candidates.add(absPath);
+	} else if (isAbsolute(path)) {
+		absPath = normalize(path);
+	} else if (path.startsWith("~/")) {
+		absPath = join(homedir(), path.slice(2));
+		candidates.add(absPath);
 	}
-	try {
-		const home = process.env.HOME ?? "";
-		if (home && path.startsWith("~/")) {
-			const expanded = join(home, path.slice(2));
-			candidates.add(expanded);
-			candidates.add(realpathSync(expanded));
+	if (absPath) {
+		try {
+			candidates.add(resolveRealPath(absPath));
+		} catch {
+			// ignore
 		}
-	} catch {
-		// 路径不存在：保留已展开写法
 	}
 	for (const candidate of candidates) {
 		const hit = matchPatterns(policy.denyPaths, candidate);
@@ -249,11 +257,18 @@ function denyPathHit(path: string, policy: GatePolicyFile, cwd?: string): string
 	return null;
 }
 
-function policyHit(command: string, finding: Finding): string | null {
-	// critical / 受保护路径永不自动放行；只要命令里含 rm 也不由 allow 规则核准
-	// （对齐 Claude Code：危险 rm 不会被 Bash/Bash(*) 规则放行，安全 rm 走废纸篓改写）
-	if (finding.kind === "protected-path" || finding.severity === "critical" || finding.rm || finding.rmTouched) return null;
-	const policy = loadGatePolicy();
+function policyHit(policy: GatePolicyFile, command: string, finding: Finding): string | null {
+	// critical / 受保护路径永不自动放行；只要命令里含 rm 也不由 allow 规则核准；
+	// long-running-command 也不能被 allow 放行（否则无 UI 下前台 dev server 会重新挂死）
+	if (
+		finding.kind === "protected-path" ||
+		finding.severity === "critical" ||
+		finding.rm ||
+		finding.rmTouched ||
+		finding.kind === "long-running-command"
+	) {
+		return null;
+	}
 	if (policyExpired(policy)) return null; // allowUntil 缺失/非法/过期 → allow 整体不生效
 	return matchPatterns(policy.allow, command);
 }
@@ -662,6 +677,7 @@ export default function (pi: ExtensionAPI) {
 			const hit = findProtectedPath(path, cwd);
 			if (!hit) return undefined;
 
+			logGate(`protected-path-block :: ${path}`);
 			if (ctx.hasUI) {
 				ctx.ui.notify(`Blocked write to protected path: ${path}`, "warning");
 			}
@@ -683,7 +699,10 @@ export default function (pi: ExtensionAPI) {
 				logGate(`strict-block (${label})`);
 				return { block: true, reason: `Blocked by safety-gate strict mode: ${finding.reason}` };
 			}
-			if (!ctx.hasUI) return { block: true, reason: `Blocked with no UI to confirm: ${finding.reason}` };
+			if (!ctx.hasUI) {
+				logGate(`background-agent-block :: ${label.slice(0, 200)}`);
+				return { block: true, reason: `Blocked with no UI to confirm: ${finding.reason}` };
+			}
 			ctx.ui.notify(`\u26a0\ufe0f safety-gate: ${finding.reason}`, "warning");
 			return decide(ctx, "\u26a0\ufe0f safety-gate", terminalMessage(finding, label, 1, 1), finding.reason, label).then((verdict) => {
 				if (verdict === "approved") return undefined;
@@ -707,9 +726,24 @@ export default function (pi: ExtensionAPI) {
 					};
 				}
 			}
-			// bg_run 带 isAgent:true 等价于起 LLM 子进程，与 bg_run_pi_attested 同档处理
+			// bg_run 带 isAgent:true 等价于起 LLM 子进程，与 bg_run_pi_attested 同档处理；
+			// 但 deny 规则 / 凭据 hardBlock / yolo 的 critical 边界先照常生效
 			if (event.toolName === "bg_run" && event.input.isAgent === true) {
-				return await backgroundAgentFinding("bg_run(isAgent=true)");
+				const deniedAgent = denyHit(command, policy);
+				if (deniedAgent) {
+					logGate(`deny-block (${deniedAgent}) :: ${command}`);
+					return { block: true, reason: `Blocked by deny rule (${deniedAgent}): ${command.slice(0, 160)}` };
+				}
+				const agentCmd = analyzeCommand(command, cwd);
+				if (agentCmd?.hardBlock) {
+					logGate(`hard-block :: ${command}`);
+					return { block: true, reason: `Blocked (credentials): ${agentCmd.reason}` };
+				}
+				if (mode === "yolo" && agentCmd?.severity === "critical") {
+					logGate(`yolo-critical-block :: ${command}`);
+					return { block: true, reason: `Blocked in yolo: critical severity operation (${agentCmd.reason})` };
+				}
+				return await backgroundAgentFinding(`bg_run(isAgent=true) :: ${command.slice(0, 200)}`);
 			}
 
 			// 显式 deny 与凭据硬阻断在 yolo 下也生效
@@ -767,7 +801,7 @@ export default function (pi: ExtensionAPI) {
 			}
 
 			// 1) 离开前预授权过的命令，不打扰（无 UI 也生效）
-			const allowed = policyHit(command, finding);
+			const allowed = policyHit(policy, command, finding);
 			if (allowed !== null) {
 				logGate(`policy-allow ${allowed} :: ${command}`);
 				if (ctx.hasUI) ctx.ui.notify(`safety-gate: 预授权放行（${allowed}）`, "info");

@@ -176,10 +176,9 @@ pi-eink 的 Kindle 远程确认依赖本扩展的 `pending.json` 握手。不装
 2. 项目脚本内部做什么（`npm run xxx`、`make`）
 3. 数据外传（`curl --data @file`）
 4. 任何针对命令文本的混淆：分片拼接、多层编码
-5. pi 以 `-p` 或 `--mode json` 运行时没有 UI，一律阻断（fail-closed）
-6. 人工在输入框直接敲的 `/bg` 斜杠命令（pi-background-tasks）与 `!` user bash 不经过
-   `tool_call`，本扩展看不到；pi 的 `input` 事件对斜杠命令不触发，没有扩展层拦截点
-   （工具侧的 `bg_run` / `bg_run_pi_attested` 已覆盖）
+5. pi 以 `-p` 或 `--mode json` 运行时没有 UI：无法确认的命中一律阻断（`unparsed` 同样阻断）；但废纸篓改写、`policyHit` 预授权、`informational`、`notice` 仍按规则放行，`yolo` 不受影响
+6. 人工在输入框直接敲的 `/bg` 斜杠命令（pi-background-tasks）不经过 `tool_call`，本扩展看不到；
+   `!` user bash 可以（本扩展未实现）通过 pi 的 `user_bash` 事件拦截；工具侧的 `bg_run` / `bg_run_pi_attested` 已覆盖
 
 ---
 
@@ -187,8 +186,11 @@ pi-eink 的 Kindle 远程确认依赖本扩展的 `pending.json` 握手。不装
 
 | 变量 | 默认 | 含义 |
 |---|---|---|
-| `EINK_GATE_TIMEOUT_MS` | `90000` | 终端确认等待时长，超时按拒绝 |
-| `EINK_BRIDGE_PORT` | — | 由 eink-bridge 使用，与本扩展共享 `bridges.json` 判断本进程是否有 bridge |
+| `EINK_GATE_TIMEOUT_MS` | `90000` | 终端/Kindle 确认等待时长，超时按拒绝 |
+| `PI_SAFETY_GATE_MODE` | — | 强制模式（`standard` / `strict` / `yolo`），优先级高于配置文件 |
+| `PI_SAFETY_GATE_CONFIG` | `~/.pi/eink/gate-config.json` | 模式配置文件路径 |
+| `PI_SAFETY_GATE_POLICY` | `~/.pi/eink/gate-policy.json` | 预授权/deny 策略文件路径 |
+| `PI_SAFETY_GATE_LOG` | `~/.pi/eink/gate.log` | 审计日志路径 |
 
 ---
 

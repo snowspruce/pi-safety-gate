@@ -5,7 +5,7 @@
 ## 测试
 
 ```sh
-npm test          # = node --experimental-strip-types extensions/safety-gate/rules.test.ts
+npm test          # = rules.test.ts && gate.test.ts
 ```
 
 规则引擎（`rules.ts`）刻意不 import `pi`，所以能在 agent 之外直接跑。`index.ts` 依赖运行时注入

@@ -75,7 +75,7 @@ package 不会被已在运行的会话的 `/reload` 纳入（实测同一个 ses
 - 切换：`/gate [standard|strict|yolo]` 写 `~/.pi/eink/gate-config.json`；环境变量 `PI_SAFETY_GATE_MODE` 优先。
 - `standard` 下调整：无 UI 时 cwd 内 `rm` 仍改写废纸篓放行、预授权策略 `policyHit` 也生效（此前被 no-UI 一刀切挡掉）；`long-running-command` 有 UI 时改为弹确认（提示优先 `bg_run`），无 UI 仍阻断。
 - 测试：`extensions/safety-gate/gate.test.ts` 增加三种模式与无 UI 改写放行断言。
-- 2026-12-24 补充：模式显示在输入框下方（`setWidget("safety-gate-mode", …, { placement: "belowEditor" })`，session_start / /gate / 快捷键时刷新）；`shift+tab` 循环切换（需在 `~/.pi/agent/keybindings.json` 把 `app.thinking.cycle` 挪到 `alt+t`，否则 Pi 跳过扩展快捷键）；`/gate` 命令与快捷键都写 `gate-config.json`；配置文件路径可被 `PI_SAFETY_GATE_CONFIG` 覆盖（测试用）。
+- 2026-12-24 补充：模式显示在输入框下方（`setWidget("safety-gate-mode", …, { placement: "belowEditor" })`，session_start / /gate / 快捷键时刷新）；`shift+tab` 循环切换（需在 `~/.pi/agent/keybindings.json` 把 `app.thinking.cycle` 挪到 `ctrl+q`，否则 Pi 跳过扩展快捷键）；`/gate` 命令与快捷键都写 `gate-config.json`；配置文件路径可被 `PI_SAFETY_GATE_CONFIG` 覆盖（测试用）。
 
 ## yolo 语义收敛（2026-12-24 晚）
 

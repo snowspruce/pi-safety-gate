@@ -41,12 +41,12 @@ pi 会忽略这些多出来的字段在前台执行，曾把子 agent 挂死 1h1
 
 模式会显示在输入框下方：`🛡 safety-gate: standard（危险命令弹确认） · shift+tab 切换 /gate 指定`。
 
-由于 Pi 把 `shift+tab` 默认绑给 `app.thinking.cycle` 且禁止扩展覆盖内置键，要在 `~/.pi/agent/keybindings.json` 把 thinking 循环挪走：
+由于 Pi 把 `shift+tab` 默认绑给 `app.thinking.cycle` 且禁止扩展覆盖内置键，要在 `~/.pi/agent/keybindings.json` 把 thinking 循环挪到 `ctrl+q`（macOS 上 Option/Alt 组合常被终端当特殊字符，`ctrl+q` 无冲突、无需配置 Option-as-Meta）：
 
 ```json
 {
   "$schema": "https://pi.dev/schemas/keybindings.schema.json",
-  "app.thinking.cycle": "alt+t"
+  "app.thinking.cycle": "ctrl+q"
 }
 ```
 

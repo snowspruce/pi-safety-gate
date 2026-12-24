@@ -67,3 +67,11 @@ package 不会被已在运行的会话的 `/reload` 纳入（实测同一个 ses
 
 等稳定了再换成 package：`pi install ~/Documents/Program/pi-safety-gate` 并删掉软链。两者不要
 并存，否则同一命令会问两次。
+
+
+## 拦截模式（2026-12-24）
+
+- 新增 `GateMode`：`standard`（默认）/ `strict`（全阻断不确认）/ `yolo`（全放行留痕）。
+- 切换：`/gate [standard|strict|yolo]` 写 `~/.pi/eink/gate-config.json`；环境变量 `PI_SAFETY_GATE_MODE` 优先。
+- `standard` 下调整：无 UI 时 cwd 内 `rm` 仍改写废纸篓放行、预授权策略 `policyHit` 也生效（此前被 no-UI 一刀切挡掉）；`long-running-command` 有 UI 时改为弹确认（提示优先 `bg_run`），无 UI 仍阻断。
+- 测试：`extensions/safety-gate/gate.test.ts` 增加三种模式与无 UI 改写放行断言。

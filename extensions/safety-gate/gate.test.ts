@@ -84,6 +84,46 @@ expect(r8 === undefined, "bg_run 常驻命令应放行", JSON.stringify(r8));
 const r9 = await call("bash", { command: "npm run build", isAgent: false, name: "x", timeoutSeconds: 60 });
 expect(r9?.block === true && /bg_run/.test(String(r9?.reason)), "bash 带 bg_run 参数应阻断并提示", JSON.stringify(r9));
 
+// --- 模式：standard / strict / yolo ---
+{
+	const prevEnv = process.env.PI_SAFETY_GATE_MODE;
+	const setMode = (m: string) => { process.env.PI_SAFETY_GATE_MODE = m; };
+
+	// strict：UI 下也直接阻断、不弹确认；rm 也不改写
+	setMode("strict");
+	let confirms = 0;
+	const approveUi = () => ({ hasUI: true, cwd: CWD, ui: { notify() {}, confirm: async () => { confirms++; return true; } } });
+	const s1 = await callWith(approveUi(), "bash", { command: "git push --force" });
+	expect(s1?.block === true && /strict/.test(String(s1?.reason)), "strict 应直接阻断", JSON.stringify(s1));
+	expect(confirms === 0, "strict 不应弹确认", String(confirms));
+	const s2 = await callWith(approveUi(), "bash", { command: "rm -rf dist" });
+	expect(s2?.block === true, "strict 下 rm 也不改写放行", JSON.stringify(s2));
+
+	// yolo：全部放行，只留痕
+	setMode("yolo");
+	expect((await callWith(approveUi(), "bash", { command: "rm -rf /" })) === undefined, "yolo 应放行危险命令", "");
+	expect((await callWith(approveUi(), "bash", { command: "python3 scripts/native_fixture.py" })) === undefined, "yolo 应放行常驻命令", "");
+	expect((await callWith(approveUi(), "write", { path: "~/.pi/agent/auth.json" })) === undefined, "yolo 应放行受保护路径写入", "");
+
+	// standard + UI：常驻命令改为可确认（以前硬阻断），确认后放行
+	setMode("standard");
+	confirms = 0;
+	const st1 = await callWith(approveUi(), "bash", { command: "python3 scripts/native_fixture.py" });
+	expect(st1 === undefined, "standard+UI 常驻命令确认后应放行", JSON.stringify(st1));
+	expect(confirms > 0, "standard+UI 常驻命令应弹确认", String(confirms));
+
+	// standard 无 UI：常驻命令仍阻断并提示 bg_run
+	const st2 = await callWith({ hasUI: false, cwd: CWD, ui: { notify() {} } }, "bash", { command: "python3 scripts/native_fixture.py" });
+	expect(st2?.block === true && /bg_run/.test(String(st2?.reason)), "standard 无 UI 常驻命令应阻断并提示 bg_run", JSON.stringify(st2));
+
+	// standard 无 UI：cwd 内 rm 改写废纸篓放行（以前被 no-UI 一刀切阻断）
+	const st3Input = { command: "rm -rf dist" };
+	const st3 = await callWith({ hasUI: false, cwd: CWD, ui: { notify() {} } }, "bash", st3Input);
+	expect(st3 === undefined && st3Input.command.includes("mv --"), "standard 无 UI rm 应改写废纸篓放行", JSON.stringify(st3) + " / " + st3Input.command);
+
+	if (prevEnv === undefined) delete process.env.PI_SAFETY_GATE_MODE; else process.env.PI_SAFETY_GATE_MODE = prevEnv;
+}
+
 console.log(`通过 ${passed}，失败 ${failures.length}`);
 if (failures.length > 0) {
 	for (const f of failures) console.log(`  ✗ ${f}`);

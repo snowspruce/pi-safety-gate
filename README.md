@@ -16,10 +16,27 @@ pi 扩展：在 `tool_call` 上拦截危险 bash 命令与受保护路径写入�
 | `dangerous` | 语义明确的破坏：强推、`reset --hard`、提权、写裸设备、脚本落地再执行、管道进 shell、内联破坏性代码 | 一次确认；能改写成移入废纸篓则不打扰 |
 | `notice` | 只是无法核验（引号不闭合） | 只通知，不拦 |
 | `protected-path` | `write`/`edit` 写受保护路径 | 直接阻断，无确认框 |
-| `long-running-command` | 前台运行常驻进程（`npm run dev`、`vite`、`python -m http.server`、`python3 … fixture.py`、`node server.js`、`tail -f`、`tsc --watch`、`docker compose up` 未 `-d` 等） | `bash` 直接阻断并提示改用 `bg_run`；`bg_run` 本身放行；已 `&` 后台化或 `timeout` 包裹的不拦 |
+| `long-running-command` | 前台运行常驻进程（`npm run dev`、`vite`、`python -m http.server`、`python3 … fixture.py`、`node server.js`、`tail -f`、`tsc --watch`、`docker compose up` 未 `-d` 等） | standard：有 UI 弹确认（提示优先 `bg_run`），无 UI 直接阻断；strict：一律阻断；`bg_run` 本身放行；已 `&` 后台化或 `timeout` 包裹的不拦 |
 
 另外，`bash` 调用里出现 `bg_run` 的参数（`isAgent` / `timeoutSeconds` / `name`）时直接阻断并提示改用 `bg_run`——
 pi 会忽略这些多出来的字段在前台执行，曾把子 agent 挂死 1h18m。
+
+---
+
+## 拦截模式（对齐 Claude Code 的权限模式）
+
+| 模式 | 行为 | 适用 |
+|---|---|---|
+| `standard`（默认） | 危险命令弹确认（终端或 Kindle，无 UI 一律阻断）；`critical` 两次确认；cwd 内 `rm` 自动改写废纸篓后放行（无 UI 也放行）；凭据写入硬阻断 | 日常交互 |
+| `strict` | 全部命中规则一律阻断，不弹确认、不改写 | CI / 无人值守 / 敏感项目 |
+| `yolo` | 全部放行，只在 `gate.log` 留痕（对应 Claude Code 的 `bypassPermissions`） | 明确要放开时的自动化/临时作业 |
+
+切换方式：
+- 斜杠命令：`/gate`（查看当前模式）、`/gate standard | strict | yolo`（写 `~/.pi/eink/gate-config.json` 并对当前进程生效）
+- 环境变量：`PI_SAFETY_GATE_MODE=standard|strict|yolo`（优先级最高，例如 `PI_SAFETY_GATE_MODE=yolo pi -p ...`）
+- 优先级：环境变量 > `gate-config.json` > `standard`
+
+注意：`/gate` 只影响本扩展能看到的工具调用；`yolo` 连凭据写入与受保护路径都放行，会写 `gate.log` 的 `yolo-allow` 记录。
 
 ---
 

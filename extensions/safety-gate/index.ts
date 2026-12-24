@@ -21,7 +21,7 @@
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { appendFileSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -42,6 +42,46 @@ const TERMINAL_TIMEOUT_MS = Number(process.env.EINK_GATE_TIMEOUT_MS ?? 90_000);
 const TRASH_ROOT = join(EINK_DIR, "trash");
 /** 离开前预授权：见 README / gate.log。 */
 const POLICY_FILE = join(EINK_DIR, "gate-policy.json");
+/**
+ * 拦截模式（对齐 Claude Code 的权限模式思路，但跑在本扩展里）：
+ *   standard —— 默认：危险命令弹确认（终端或 Kindle）；无 UI（子 agent / -p）时阻断；
+ *   strict   —— 一律阻断，不弹确认（CI / 无人值守 / 不放心的项目）；
+ *   yolo     —— 全部放行，只留痕（对应 Claude Code 的 bypassPermissions）。
+ * 优先级：环境变量 PI_SAFETY_GATE_MODE > ~/.pi/eink/gate-config.json > standard。
+ * 切换：/gate standard | strict | yolo（写入 gate-config.json 并对当前进程生效）。
+ */
+export type GateMode = "standard" | "strict" | "yolo";
+const GATE_MODES: GateMode[] = ["standard", "strict", "yolo"];
+const GATE_CONFIG = join(EINK_DIR, "gate-config.json");
+
+function parseMode(value: unknown): GateMode | null {
+	if (typeof value !== "string") return null;
+	const mode = value.trim().toLowerCase();
+	return (GATE_MODES as string[]).includes(mode) ? (mode as GateMode) : null;
+}
+
+export function currentMode(): GateMode {
+	const fromEnv = parseMode(process.env.PI_SAFETY_GATE_MODE);
+	if (fromEnv) return fromEnv;
+	try {
+		const config = JSON.parse(readFileSync(GATE_CONFIG, "utf8")) as { mode?: unknown };
+		const fromFile = parseMode(config?.mode);
+		if (fromFile) return fromFile;
+	} catch {
+		// 没配置就是 standard
+	}
+	return "standard";
+}
+
+function writeMode(mode: GateMode): void {
+	try {
+		mkdirSync(EINK_DIR, { recursive: true });
+		writeJsonAtomic(GATE_CONFIG, { mode });
+	} catch {
+		// 写不进去就只对当前进程生效
+	}
+	process.env.PI_SAFETY_GATE_MODE = mode;
+}
 /** 每一次自动放行都留痕，回来可以逐条核对。 */
 const GATE_LOG = join(EINK_DIR, "gate.log");
 
@@ -407,6 +447,28 @@ function kindleReason(finding: Finding, pass: number, total: number): string {
 }
 
 export default function (pi: ExtensionAPI) {
+	if (typeof (pi as { registerCommand?: unknown }).registerCommand === "function") {
+		pi.registerCommand("gate", {
+			description: "查看或切换 safety-gate 模式：/gate [standard|strict|yolo]",
+			handler: async (args: string, cmdCtx: { ui?: { notify?: (msg: string, level?: string) => void } }) => {
+				const arg = String(args ?? "").trim().toLowerCase();
+				const notify = cmdCtx?.ui?.notify?.bind(cmdCtx.ui);
+				if (!arg) {
+					notify?.(`safety-gate 当前模式：${currentMode()}（可选 /gate standard | strict | yolo）`, "info");
+					return;
+				}
+				const mode = parseMode(arg);
+				if (!mode) {
+					notify?.("用法：/gate [standard|strict|yolo]", "warning");
+					return;
+				}
+				writeMode(mode);
+				logGate(`mode -> ${mode}`);
+				notify?.(`safety-gate 模式切换为：${mode}`, "info");
+			},
+		});
+	}
+
 	pi.on("session_start", async () => {
 		pruneTrash();
 		rotateGateLog();
@@ -414,6 +476,18 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("tool_call", async (event, ctx) => {
 		const cwd = ctx.cwd ?? process.cwd();
+		const mode = currentMode();
+
+		// yolo：全部放行，只留痕（写多少都记，便于回看）
+		if (mode === "yolo") {
+			const target = event.toolName === "bash" || event.toolName === "bg_run"
+				? String(event.input.command ?? "").slice(0, 300)
+				: String(event.input.path ?? event.input.prompt ?? "").slice(0, 300);
+			if (["bash", "bg_run", "write", "edit", "bg_run_pi_attested"].includes(event.toolName)) {
+				logGate(`yolo-allow ${event.toolName} :: ${target}`);
+			}
+			return undefined;
+		}
 
 		if (event.toolName === "write" || event.toolName === "edit") {
 			const path = event.input.path as string;
@@ -447,13 +521,8 @@ export default function (pi: ExtensionAPI) {
 			const finding = analyzeCommand(command, cwd);
 			if (!finding) return undefined;
 
-			// 常驻进程只有 bg_run 才是正确用法：bg_run 放行，bash 直接阻断并指向 bg_run。
-			if (finding.kind === "long-running-command") {
-				if (event.toolName === "bg_run") return undefined;
-				logGate(`long-running-block :: ${command}`);
-				if (ctx.hasUI) ctx.ui.notify(`safety-gate: ${finding.reason}`, "warning");
-				return { block: true, reason: finding.reason };
-			}
+			// 常驻进程只有 bg_run 才是正确用法：bg_run 一律放行。
+			if (finding.kind === "long-running-command" && event.toolName === "bg_run") return undefined;
 
 			// unparsed 只是引号不闭合（解析器限制），不是风险信号；
 			// 可解析的片段已逐段查过，没命中就不该拦。
@@ -464,18 +533,20 @@ export default function (pi: ExtensionAPI) {
 				return undefined;
 			}
 
-			if (!ctx.hasUI) {
-				return { block: true, reason: `Blocked with no UI to confirm (${finding.kind}): ${finding.reason}` };
-			}
-
-			// 0) 凭据文件：连确认都不给
+			// 0) 凭据文件：连确认都不给（standard / strict 都一样）
 			if (finding.hardBlock) {
 				logGate(`hard-block :: ${command}`);
 				if (ctx.hasUI) ctx.ui.notify(`safety-gate: 拒绝触碰 pi 凭据（${finding.reason}）`, "error");
 				return { block: true, reason: `Blocked (credentials): ${finding.reason}` };
 			}
 
-			// 1) 离开前预授权过的命令，不打扰
+			// strict：不确认，直接阻断（无人值守 / CI / 敏感项目）
+			if (mode === "strict") {
+				logGate(`strict-block (${finding.kind}) :: ${command}`);
+				return { block: true, reason: `Blocked by safety-gate strict mode (${finding.kind}): ${finding.reason}` };
+			}
+
+			// 1) 离开前预授权过的命令，不打扰（无 UI 也生效）
 			const allowed = policyHit(command, finding);
 			if (allowed !== null) {
 				logGate(`policy-allow ${allowed} :: ${command}`);
@@ -483,7 +554,7 @@ export default function (pi: ExtensionAPI) {
 				return undefined;
 			}
 
-			// 2) cwd 内的简单删除改写成「移入废纸篓」：可恢复，就不必问。
+			// 2) cwd 内的简单删除改写成「移入废纸篓」：可恢复，就不必问（无 UI 也放行）。
 			//    改写会保留同一命令里的其他段（`&& git push --force` 之类），而
 			//    analyzeCommand 只返回第一个 finding（rm 段在前时后面的危险段没机会
 			//    被检查）——所以改写后的整条命令必须重新过一遍规则，仍有风险就不改写、
@@ -498,6 +569,12 @@ export default function (pi: ExtensionAPI) {
 					}
 					return undefined;
 				}
+			}
+
+			// 3) 没有 UI（子 agent / -p）：无法确认就阻断；常驻命令的 reason 已提示用 bg_run
+			if (!ctx.hasUI) {
+				if (finding.kind === "long-running-command") logGate(`long-running-block :: ${command}`);
+				return { block: true, reason: `Blocked with no UI to confirm (${finding.kind}): ${finding.reason}` };
 			}
 
 			const total = finding.severity === "critical" ? 2 : 1;
@@ -543,6 +620,10 @@ export default function (pi: ExtensionAPI) {
 				severity: "dangerous",
 				reason: "bg_run_pi_attested 会启动可调用工具的 Pi 子进程，无法静态核验其行为",
 			};
+			if (mode === "strict") {
+				logGate(`strict-block (bg_run_pi_attested) :: ${prompt.slice(0, 200)}`);
+				return { block: true, reason: `Blocked by safety-gate strict mode: ${finding.reason}` };
+			}
 			if (!ctx.hasUI) {
 				return { block: true, reason: `Blocked with no UI to confirm: ${finding.reason}` };
 			}

@@ -261,6 +261,9 @@ allowed("node 脚本跑构建（不拦）", "node -e 'require(\"./build.js\")'")
 expect(planTrashRewrite("rm -rf /Users/dev/Downloads/old", CWD, T) === null, "cwd 外（非临时）不得改写", "not null");
 	expect(planTrashRewrite("rm -rf *", CWD, T) === null, "通配符不得改写", "not null");
 	expect(planTrashRewrite("rm -rf dist && npm run build", CWD, T) !== null, "多命令里的安全 rm 段应改写", "null");
+	// 同名不同路径的目标：mv 进同一个废纸篓目录会嵌套成 trash/tmp/tmp，交回人工
+	expect(planTrashRewrite("rm -rf a/tmp b/tmp", CWD, T) === null,
+		"同名不同路径的目标不得改写（否则第二个会嵌进第一个目录）", "not null");
 	expect(planTrashRewrite("rm -rf dist && rm -rf *", CWD, T) === null, "任一 rm 段带通配符则整体不改写", "not null");
 	expect(planTrashRewrite("cd sub && rm -rf build", CWD, T) !== null, "cd 之后的 rm 也应改写", "null");
 	expect(planTrashRewrite("rm -rf 'my dir'", CWD, T) === null, "带空格路径不得改写", "not null");

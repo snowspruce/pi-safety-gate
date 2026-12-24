@@ -983,6 +983,7 @@ export function planTrashRewrite(
 		if (targets.length === 0) return null;
 
 		const resolved = targets.map((target) => resolveLiteral(target, vars));
+		const seenBases = new Set<string>();
 		for (const target of resolved) {
 			if (!TRASH_SAFE_TARGET.test(target)) return null;
 			if (isDangerousRoot(target)) return null;
@@ -990,6 +991,11 @@ export function planTrashRewrite(
 			const abs = normalize(isAbsolute(expanded) ? expanded : resolve(segmentCwd, expanded));
 			if (!isInsideCwd(abs, segmentCwd) && !isEphemeralPath(abs)) return null;
 			if (abs === resolve(segmentCwd)) return null; // 删 cwd 自己：交给人工
+			// 同名不同路径的目标（a/tmp b/tmp）都 mv 进同一个废纸篓目录时，第二个会
+			// 被塞进第一个目录（trash/tmp/tmp），恢复路径与日志都对不上 —— 交回人工。
+			const base = basenameOf(target.replace(/\/+$/, "")) || target;
+			if (seenBases.has(base)) return null;
+			seenBases.add(base);
 		}
 		const tail = redirects.length > 0 ? " " + redirects.join(" ") : "";
 		// 目标不存在时要和原生 `rm -rf` 一样静默成功：直接 `mv -- a missing` 会因为

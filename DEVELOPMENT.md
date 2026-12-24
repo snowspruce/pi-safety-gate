@@ -76,3 +76,10 @@ package 不会被已在运行的会话的 `/reload` 纳入（实测同一个 ses
 - `standard` 下调整：无 UI 时 cwd 内 `rm` 仍改写废纸篓放行、预授权策略 `policyHit` 也生效（此前被 no-UI 一刀切挡掉）；`long-running-command` 有 UI 时改为弹确认（提示优先 `bg_run`），无 UI 仍阻断。
 - 测试：`extensions/safety-gate/gate.test.ts` 增加三种模式与无 UI 改写放行断言。
 - 2026-12-24 补充：模式显示在输入框下方（`setWidget("safety-gate-mode", …, { placement: "belowEditor" })`，session_start / /gate / 快捷键时刷新）；`shift+tab` 循环切换（需在 `~/.pi/agent/keybindings.json` 把 `app.thinking.cycle` 挪到 `alt+t`，否则 Pi 跳过扩展快捷键）；`/gate` 命令与快捷键都写 `gate-config.json`；配置文件路径可被 `PI_SAFETY_GATE_CONFIG` 覆盖（测试用）。
+
+## yolo 语义收敛（2026-12-24 晚）
+
+- 对齐成熟 harness：Claude Code 的 `bypassPermissions` 仍会走 ask/deny 规则、`--dangerously-skip-permissions` 需显式确认；Codex CLI 把「审批策略」与「沙箱」分成两轴（`--yolo` = 两者都去掉并不推荐）；Gemini CLI 的 YOLO 仍遵守设置里的 hard deny 规则，并支持 `disableYoloMode`。
+- 本扩展：`yolo` 不再无条件放行——pi 凭据写入（`isCredentialTarget`）与 `gate-policy.json` 的 `deny`/`denyPaths` 在 yolo 下仍阻断；`disableYolo: true` 会让 yolo 退化为 standard；其余全部放行并写 `yolo-allow` 日志。
+- 策略文件路径可用 `PI_SAFETY_GATE_POLICY` 覆盖（测试用临时文件）。
+- 测试：`gate.test.ts` 增加 yolo 仍拦凭据写入 / deny / denyPaths、disableYolo 退化等断言。

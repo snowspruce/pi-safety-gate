@@ -25,7 +25,7 @@ import { appendFileSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSyn
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { analyzeCommand, findProtectedPath, planTrashRewrite, type Finding } from "./rules.ts";
+import { analyzeCommand, findProtectedPath, isCredentialTarget, planTrashRewrite, type Finding } from "./rules.ts";
 
 const EINK_DIR = join(homedir(), ".pi/eink");
 const BRIDGES_FILE = join(EINK_DIR, "bridges.json");
@@ -137,28 +137,64 @@ function trashDirFor(): string {
  *     "allow": [{ "commandRe": "^npm (run )?(test|lint|build)\\b" }] }
  * 只对「语义明确的破坏」生效；critical 和受保护路径永不自动放行。
  */
-function policyHit(command: string, finding: Finding): string | null {
-	if (finding.kind === "protected-path" || finding.severity === "critical") return null;
-	let policy: { allowUntil?: unknown; allow?: unknown };
+function gatePolicyPath(): string {
+	return process.env.PI_SAFETY_GATE_POLICY || POLICY_FILE;
+}
+
+interface GatePolicyFile {
+	allowUntil?: unknown;
+	allow?: unknown;
+	/** 显式 deny 规则：所有模式（含 yolo）都阻断，优先级高于 allow 与模式。 */
+	deny?: unknown;
+	/** 写/改路径 deny 规则（正则），所有模式（含 yolo）都阻断。 */
+	denyPaths?: unknown;
+	/** true 时禁止 yolo，按 standard 处理（对齐 Gemini CLI 的 disableYoloMode）。 */
+	disableYolo?: unknown;
+}
+
+function loadGatePolicy(): GatePolicyFile {
 	try {
-		policy = JSON.parse(readFileSync(POLICY_FILE, "utf8"));
+		const parsed = JSON.parse(readFileSync(gatePolicyPath(), "utf8"));
+		return parsed && typeof parsed === "object" ? (parsed as GatePolicyFile) : {};
 	} catch {
-		return null;
+		return {};
 	}
-	if (typeof policy.allowUntil === "string") {
-		const until = Date.parse(policy.allowUntil);
-		if (!Number.isFinite(until) || Date.now() > until) return null; // 过期就整体失效
-	}
-	for (const entry of Array.isArray(policy.allow) ? policy.allow : []) {
-		const pattern = (entry as { commandRe?: unknown })?.commandRe;
+}
+
+function policyExpired(policy: GatePolicyFile): boolean {
+	if (typeof policy.allowUntil !== "string") return false;
+	const until = Date.parse(policy.allowUntil);
+	return !Number.isFinite(until) || Date.now() > until;
+}
+
+function matchPatterns(entries: unknown, text: string): string | null {
+	for (const entry of Array.isArray(entries) ? entries : []) {
+		// 允许两种写法：字符串正则，或 { commandRe: "..." }
+		const pattern = typeof entry === "string" ? entry : (entry as { commandRe?: unknown })?.commandRe;
 		if (typeof pattern !== "string") continue;
 		try {
-			if (new RegExp(pattern).test(command)) return pattern;
+			if (new RegExp(pattern).test(text)) return pattern;
 		} catch {
 			// 坏正则忽略，不影响其它条目
 		}
 	}
 	return null;
+}
+
+/** 显式 deny 规则（所有模式都生效，包括 yolo）。 */
+function denyHit(command: string, policy: GatePolicyFile): string | null {
+	return matchPatterns(policy.deny, command);
+}
+
+function denyPathHit(path: string, policy: GatePolicyFile): string | null {
+	return matchPatterns(policy.denyPaths, path);
+}
+
+function policyHit(command: string, finding: Finding): string | null {
+	if (finding.kind === "protected-path" || finding.severity === "critical") return null;
+	const policy = loadGatePolicy();
+	if (policyExpired(policy)) return null; // 过期就整体失效
+	return matchPatterns(policy.allow, command);
 }
 
 /**
@@ -533,22 +569,31 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("tool_call", async (event, ctx) => {
 		const cwd = ctx.cwd ?? process.cwd();
-		const mode = currentMode();
+		const policy = loadGatePolicy();
+		// yolo 可被策略禁用（disableYolo），禁用时按 standard 处理
+		const requestedMode = currentMode();
+		const mode: GateMode = requestedMode === "yolo" && policy.disableYolo === true ? "standard" : requestedMode;
+		if (requestedMode !== mode) logGate("yolo disabled by policy; using standard");
 
-		// yolo：全部放行，只留痕（写多少都记，便于回看）
-		if (mode === "yolo") {
-			const target = event.toolName === "bash" || event.toolName === "bg_run"
-				? String(event.input.command ?? "").slice(0, 300)
-				: String(event.input.path ?? event.input.prompt ?? "").slice(0, 300);
-			if (["bash", "bg_run", "write", "edit", "bg_run_pi_attested"].includes(event.toolName)) {
-				logGate(`yolo-allow ${event.toolName} :: ${target}`);
-			}
-			return undefined;
-		}
-
+		// 不因模式豁免的两类：pi 凭据写入、显式 deny 规则（对齐 Claude Code 的 deny 规则恒生效 /
+		// Gemini CLI「YOLO 也遵守 hard deny」）。
 		if (event.toolName === "write" || event.toolName === "edit") {
 			const path = event.input.path as string;
 			if (typeof path !== "string") return undefined;
+
+			const deniedPath = denyPathHit(path, policy);
+			if (deniedPath) {
+				logGate(`deny-block (path ${deniedPath}) :: ${path}`);
+				return { block: true, reason: `Blocked by deny rule (${deniedPath}): ${path}` };
+			}
+			if (isCredentialTarget(path, cwd)) {
+				logGate(`hard-block (write credentials) :: ${path}`);
+				return { block: true, reason: `Blocked (credentials): "${path}" is a pi credential file (even yolo does not touch it)` };
+			}
+			if (mode === "yolo") {
+				logGate(`yolo-allow ${event.toolName} :: ${path.slice(0, 300)}`);
+				return undefined;
+			}
 
 			const hit = findProtectedPath(path, cwd);
 			if (!hit) return undefined;
@@ -575,7 +620,24 @@ export default function (pi: ExtensionAPI) {
 				}
 			}
 
+			// 显式 deny 与凭据硬阻断在 yolo 下也生效
+			const denied = denyHit(command, policy);
+			if (denied) {
+				logGate(`deny-block (${denied}) :: ${command}`);
+				return { block: true, reason: `Blocked by deny rule (${denied}): ${command.slice(0, 160)}` };
+			}
 			const finding = analyzeCommand(command, cwd);
+			if (finding?.hardBlock) {
+				logGate(`hard-block :: ${command}`);
+				if (ctx.hasUI) ctx.ui.notify(`safety-gate: 拒绝触碰 pi 凭据（${finding.reason}）`, "error");
+				return { block: true, reason: `Blocked (credentials): ${finding.reason}` };
+			}
+
+			// yolo：除上面两条例外，其余全部放行，只留痕
+			if (mode === "yolo") {
+				logGate(`yolo-allow ${event.toolName} :: ${command.slice(0, 300)}`);
+				return undefined;
+			}
 			if (!finding) return undefined;
 
 			// 常驻进程只有 bg_run 才是正确用法：bg_run 一律放行。
@@ -588,13 +650,6 @@ export default function (pi: ExtensionAPI) {
 					ctx.ui.notify(`safety-gate: ${finding.reason}（已放行）`, "info");
 				}
 				return undefined;
-			}
-
-			// 0) 凭据文件：连确认都不给（standard / strict 都一样）
-			if (finding.hardBlock) {
-				logGate(`hard-block :: ${command}`);
-				if (ctx.hasUI) ctx.ui.notify(`safety-gate: 拒绝触碰 pi 凭据（${finding.reason}）`, "error");
-				return { block: true, reason: `Blocked (credentials): ${finding.reason}` };
 			}
 
 			// strict：不确认，直接阻断（无人值守 / CI / 敏感项目）
@@ -672,6 +727,10 @@ export default function (pi: ExtensionAPI) {
 		// 启动子 Pi 代理的工具：它调用的工具无法从参数静态核验，一律确认。
 		if (event.toolName === "bg_run_pi_attested") {
 			const prompt = typeof event.input.prompt === "string" ? event.input.prompt : "";
+			if (mode === "yolo") {
+				logGate(`yolo-allow bg_run_pi_attested :: ${prompt.slice(0, 300)}`);
+				return undefined;
+			}
 			const finding: Finding = {
 				kind: "background-agent",
 				severity: "dangerous",

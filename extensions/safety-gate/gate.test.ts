@@ -107,7 +107,11 @@ expect(r9?.block === true && /bg_run/.test(String(r9?.reason)), "bash 带 bg_run
 	setMode("yolo");
 	expect((await callWith(approveUi(), "bash", { command: "rm -rf /" })) === undefined, "yolo 应放行危险命令", "");
 	expect((await callWith(approveUi(), "bash", { command: "python3 scripts/native_fixture.py" })) === undefined, "yolo 应放行常驻命令", "");
-	expect((await callWith(approveUi(), "write", { path: "~/.pi/agent/auth.json" })) === undefined, "yolo 应放行受保护路径写入", "");
+	expect((await callWith(approveUi(), "write", { path: ".env" })) === undefined, "yolo 应放行普通受保护路径写入(.env)", "");
+	const yCred = await callWith(approveUi(), "write", { path: "~/.pi/agent/auth.json" });
+	expect(yCred?.block === true && /credential/i.test(String(yCred?.reason)), "yolo 下凭据文件写入仍应硬阻断", JSON.stringify(yCred));
+	const yCredBash = await callWith(approveUi(), "bash", { command: "echo x > ~/.pi/agent/auth.json" });
+	expect(yCredBash?.block === true && /credential/i.test(String(yCredBash?.reason)), "yolo 下 bash 写凭据仍应硬阻断", JSON.stringify(yCredBash));
 
 	// standard + UI：常驻命令改为可确认（以前硬阻断），确认后放行
 	setMode("standard");
@@ -180,6 +184,38 @@ expect(r9?.block === true && /bg_run/.test(String(r9?.reason)), "bash 带 bg_run
 	if (prevEnv === undefined) delete process.env.PI_SAFETY_GATE_MODE; else process.env.PI_SAFETY_GATE_MODE = prevEnv;
 	if (prevCfg === undefined) delete process.env.PI_SAFETY_GATE_CONFIG; else process.env.PI_SAFETY_GATE_CONFIG = prevCfg;
 	rmSync(cfgDir, { recursive: true, force: true });
+}
+
+// --- deny 规则与 disableYolo：yolo 也不是谁都放 ---
+{
+	const prevEnv = process.env.PI_SAFETY_GATE_MODE;
+	const prevCfg = process.env.PI_SAFETY_GATE_CONFIG;
+	const prevPolicy = process.env.PI_SAFETY_GATE_POLICY;
+	const dir = mkdtempSync(join(tmpdir(), "gate-policy-"));
+	process.env.PI_SAFETY_GATE_CONFIG = join(dir, "gate-config.json");
+	process.env.PI_SAFETY_GATE_POLICY = join(dir, "gate-policy.json");
+	const { writeFileSync } = await import("node:fs");
+	writeFileSync(process.env.PI_SAFETY_GATE_POLICY, JSON.stringify({
+		deny: [{ commandRe: "^git push (--force|-f)\\b" }],
+		denyPaths: ["\\.ssh/"],
+	}));
+	process.env.PI_SAFETY_GATE_MODE = "yolo";
+	const d1 = await call("bash", { command: "git push --force origin main" });
+	expect(d1?.block === true && /deny rule/.test(String(d1?.reason)), "yolo 下 deny 规则仍应阻断", JSON.stringify(d1));
+	const d2 = await call("write", { path: "~/.ssh/id_rsa" });
+	expect(d2?.block === true && /deny rule/.test(String(d2?.reason)), "yolo 下 denyPaths 仍应阻断", JSON.stringify(d2));
+	expect((await call("bash", { command: "rm -rf /" })) === undefined, "yolo 下非 deny 的危险命令应放行", "");
+
+	// disableYolo：策略禁用 yolo 时按 standard 处理
+	writeFileSync(process.env.PI_SAFETY_GATE_POLICY, JSON.stringify({ disableYolo: true }));
+	process.env.PI_SAFETY_GATE_MODE = "yolo";
+	const dis = await call("bash", { command: "python3 scripts/native_fixture.py" });
+	expect(dis?.block === true, "disableYolo 时 yolo 应退化为 standard（常驻命令无 UI 阻断）", JSON.stringify(dis));
+
+	if (prevEnv === undefined) delete process.env.PI_SAFETY_GATE_MODE; else process.env.PI_SAFETY_GATE_MODE = prevEnv;
+	if (prevCfg === undefined) delete process.env.PI_SAFETY_GATE_CONFIG; else process.env.PI_SAFETY_GATE_CONFIG = prevCfg;
+	if (prevPolicy === undefined) delete process.env.PI_SAFETY_GATE_POLICY; else process.env.PI_SAFETY_GATE_POLICY = prevPolicy;
+	rmSync(dir, { recursive: true, force: true });
 }
 
 console.log(`通过 ${passed}，失败 ${failures.length}`);

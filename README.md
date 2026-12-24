@@ -29,7 +29,7 @@ pi 会忽略这些多出来的字段在前台执行，曾把子 agent 挂死 1h1
 |---|---|---|
 | `standard`（默认） | 危险命令弹确认（终端或 Kindle，无 UI 一律阻断）；`critical` 两次确认；cwd 内 `rm` 自动改写废纸篓后放行（无 UI 也放行）；凭据写入硬阻断 | 日常交互 |
 | `strict` | 全部命中规则一律阻断，不弹确认、不改写 | CI / 无人值守 / 敏感项目 |
-| `yolo` | 全部放行，只在 `gate.log` 留痕（对应 Claude Code 的 `bypassPermissions`） | 明确要放开时的自动化/临时作业 |
+| `yolo` | 跳过确认与拦截并写 `gate.log`；**仍保留两条硬阻断**：pi 凭据写入（`auth.json`/eink token）、`gate-policy.json` 的 `deny` / `denyPaths` 显式规则 | 明确要放开时的自动化/临时作业 |
 
 切换方式：
 - 快捷键：`shift+tab` 循环 `standard → strict → yolo → standard`（需要把 Pi 内置的 `app.thinking.cycle` 挪开，见下）
@@ -51,7 +51,21 @@ pi 会忽略这些多出来的字段在前台执行，曾把子 agent 挂死 1h1
 
 改完 `/reload`（或重启 Pi）生效；不挪开时 Pi 会警告 `Extension shortcut 'shift+tab' conflicts with built-in shortcut. Skipping.`。
 
-注意：`/gate` 只影响本扩展能看到的工具调用；`yolo` 连凭据写入与受保护路径都放行，会写 `gate.log` 的 `yolo-allow` 记录。
+注意：`/gate` 只影响本扩展能看到的工具调用；`yolo` 下除凭据写入与显式 deny 规则外全部放行（含受保护路径如 `.env`、`git push --force` 等），并写 `gate.log` 的 `yolo-allow` 记录。
+
+`gate-policy.json` 里还能配「所有模式都生效」的硬规则（`deny` 与 `denyPaths` 在 yolo 下也阻断，优先级高于 `allow` 与模式）：
+
+```json
+{
+  "deny": [{ "commandRe": "^git push (--force|-f)\\b" }],
+  "denyPaths": ["\\.ssh/", "\\.env$"],
+  "disableYolo": true
+}
+```
+
+- `deny` 匹配 bash/bg_run 命令文本，`denyPaths` 匹配 write/edit 路径（都支持字符串或 `{ "commandRe": "..." }` 写法）
+- `disableYolo: true` 时 yolo 退化为 standard（对齐 Gemini CLI 的 `disableYoloMode`）
+- 文件路径可用 `PI_SAFETY_GATE_POLICY` 覆盖
 
 ---
 

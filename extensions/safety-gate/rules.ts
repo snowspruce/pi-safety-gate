@@ -145,6 +145,14 @@ function expandHome(p: string): string {
  * 返回命中的原因说明；未命中返回 null。
  * `rawPath` 可以是相对路径（相对 `cwd` 解析）或 `~` 开头。
  */
+/** 写/改目标是否是 pi 凭据文件（yolo 模式下也阻断）。 */
+export function isCredentialTarget(rawPath: string, cwd: string): boolean {
+	if (typeof rawPath !== "string" || rawPath.trim() === "") return false;
+	const expanded = expandHome(rawPath.trim());
+	const abs = normalize(isAbsolute(expanded) ? expanded : resolve(cwd, expanded));
+	return isCredentialPath(abs);
+}
+
 export function findProtectedPath(rawPath: string, cwd: string): string | null {
 	if (typeof rawPath !== "string" || rawPath.trim() === "") return null;
 

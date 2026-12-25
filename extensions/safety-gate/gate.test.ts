@@ -19,6 +19,7 @@ const realpathSyncSafe = (p: string) => { try { return realpathSync(p); } catch 
 const gate = gateMod.default;
 const currentMode = gateMod.currentMode;
 const resetModeOverride = gateMod.resetModeOverrideForTests;
+const setTerminalTimeoutForTests = gateMod.setTerminalTimeoutForTests;
 const readFileSyncSafe = (p: string) => { try { return readFileSync(p, "utf8"); } catch { return ""; } };
 
 const handlers: Record<string, (event: any, ctx: any) => Promise<any>> = {};
@@ -422,6 +423,35 @@ expect(r9?.block === true && /bg_run/.test(String(r9?.reason)), "bash 带 bg_run
 	if (prevEnv === undefined) delete process.env.PI_SAFETY_GATE_MODE; else process.env.PI_SAFETY_GATE_MODE = prevEnv;
 	if (prevCfg === undefined) delete process.env.PI_SAFETY_GATE_CONFIG; else process.env.PI_SAFETY_GATE_CONFIG = prevCfg;
 	if (prevLog === undefined) delete process.env.PI_SAFETY_GATE_LOG; else process.env.PI_SAFETY_GATE_LOG = prevLog;
+	rmSync(dir, { recursive: true, force: true });
+}
+
+
+// --- decide() 超时：终端一直没响应时按 timeout 拒绝，不会永久挂住 ---
+{
+	const prevEnv = process.env.PI_SAFETY_GATE_MODE;
+	const prevCfg = process.env.PI_SAFETY_GATE_CONFIG;
+	const prevPolicy = process.env.PI_SAFETY_GATE_POLICY;
+	const dir = mkdtempSync(join(tmpdir(), "gate-timeout-"));
+	process.env.PI_SAFETY_GATE_CONFIG = join(dir, "gate-config.json");
+	process.env.PI_SAFETY_GATE_POLICY = join(dir, "gate-policy.json");
+	process.env.PI_SAFETY_GATE_MODE = "standard";
+	resetModeOverride();
+	setTerminalTimeoutForTests(40);
+	const started = Date.now();
+	const neverCtx = { hasUI: true, cwd: CWD, ui: { notify() {}, setWidget() {}, confirm: () => new Promise<boolean>(() => {}) } };
+	// askTerminal 的超时 timer 是 unref 的（真实会话里由 stdin 保活）；测试里用 ref 的 timer 保活事件循环
+	const keepAlive = setTimeout(() => {}, 1500);
+	const res = await callWith(neverCtx, "bash", { command: "git push --force origin main" });
+	clearTimeout(keepAlive);
+	const elapsed = Date.now() - started;
+	expect(res?.block === true && /no answer/.test(String(res?.reason)), "确认超时应按拒绝阻断", JSON.stringify(res));
+	expect(elapsed < 2000, "超时应在配置时长内返回，而不是挂住", String(elapsed));
+	setTerminalTimeoutForTests(90_000);
+	resetModeOverride();
+	if (prevEnv === undefined) delete process.env.PI_SAFETY_GATE_MODE; else process.env.PI_SAFETY_GATE_MODE = prevEnv;
+	if (prevCfg === undefined) delete process.env.PI_SAFETY_GATE_CONFIG; else process.env.PI_SAFETY_GATE_CONFIG = prevCfg;
+	if (prevPolicy === undefined) delete process.env.PI_SAFETY_GATE_POLICY; else process.env.PI_SAFETY_GATE_POLICY = prevPolicy;
 	rmSync(dir, { recursive: true, force: true });
 }
 

@@ -42,7 +42,12 @@ const REMOTE_TIMEOUT_MS = 120_000;
  * 按拒绝处理则只是这一条命令失败，可以把工作留给下一次。
  */
 const TERMINAL_TIMEOUT_RAW = Number(process.env.EINK_GATE_TIMEOUT_MS);
-const TERMINAL_TIMEOUT_MS = Number.isFinite(TERMINAL_TIMEOUT_RAW) && TERMINAL_TIMEOUT_RAW > 0 ? TERMINAL_TIMEOUT_RAW : 90_000;
+let TERMINAL_TIMEOUT_MS = Number.isFinite(TERMINAL_TIMEOUT_RAW) && TERMINAL_TIMEOUT_RAW > 0 ? TERMINAL_TIMEOUT_RAW : 90_000;
+
+/** 测试用：把等待确认的超时调到毫秒级，避免真等 90s。 */
+export function setTerminalTimeoutForTests(ms: number): void {
+	if (Number.isFinite(ms) && ms > 0) TERMINAL_TIMEOUT_MS = ms;
+}
 /** 删除在这里变成「移动」，留出回头路。 */
 const TRASH_ROOT = join(EINK_DIR, "trash");
 /** 离开前预授权：见 README / gate.log。 */

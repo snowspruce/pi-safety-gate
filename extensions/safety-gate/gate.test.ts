@@ -3,7 +3,7 @@
  * bg_run 自己 spawn shell、不走 bash 工具，必须和 bash 走同一套规则；
  * 启动子 Pi 的 bg_run_pi_attested 无 UI 一律阻断。
  */
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -19,6 +19,7 @@ const realpathSyncSafe = (p: string) => { try { return realpathSync(p); } catch 
 const gate = gateMod.default;
 const currentMode = gateMod.currentMode;
 const resetModeOverride = gateMod.resetModeOverrideForTests;
+const readFileSyncSafe = (p: string) => { try { return readFileSync(p, "utf8"); } catch { return ""; } };
 
 const handlers: Record<string, (event: any, ctx: any) => Promise<any>> = {};
 gate({ on: (event: string, handler: any) => { handlers[event] = handler; } } as any);
@@ -385,6 +386,42 @@ expect(r9?.block === true && /bg_run/.test(String(r9?.reason)), "bash 带 bg_run
 	if (prevEnv === undefined) delete process.env.PI_SAFETY_GATE_MODE; else process.env.PI_SAFETY_GATE_MODE = prevEnv;
 	if (prevCfg === undefined) delete process.env.PI_SAFETY_GATE_CONFIG; else process.env.PI_SAFETY_GATE_CONFIG = prevCfg;
 	if (prevPolicy === undefined) delete process.env.PI_SAFETY_GATE_POLICY; else process.env.PI_SAFETY_GATE_POLICY = prevPolicy;
+	rmSync(dir, { recursive: true, force: true });
+}
+
+
+// --- 复审 P2：日志注入转义 + writeMode 不污染 process.env ---
+{
+	const prevEnv = process.env.PI_SAFETY_GATE_MODE;
+	const prevCfg = process.env.PI_SAFETY_GATE_CONFIG;
+	const prevLog = process.env.PI_SAFETY_GATE_LOG;
+	const dir = mkdtempSync(join(tmpdir(), "gate-log-"));
+	process.env.PI_SAFETY_GATE_CONFIG = join(dir, "gate-config.json");
+	process.env.PI_SAFETY_GATE_LOG = join(dir, "gate.log");
+	process.env.PI_SAFETY_GATE_MODE = "strict";
+	resetModeOverride();
+
+	const inject = "git push --force origin main\n2026-01-01T00:00:00Z\tpid=1\tyolo-allow fake";
+	const res = await call("bash", { command: inject });
+	expect(res?.block === true, "strict 应阻断注入命令", JSON.stringify(res));
+	const log = readFileSyncSafe(join(dir, "gate.log"));
+	const lines = log.split("\n").filter(Boolean);
+	const forged = lines.filter((line) => !/^\d{4}-\d{2}-\d{2}T/.test(line) || line.includes("\tpid=1\tyolo-allow fake") && !line.includes("\\t"));
+	expect(!lines.some((l) => l.startsWith("2026-01-01T00:00:00Z")), "命令里的换行不应伪造独立日志行", JSON.stringify(lines));
+	expect(log.includes("\\n") || lines.length === 1, "换行应被转义进同一行", log.slice(0, 200));
+
+	// writeMode 走进程内覆盖，不再写 process.env
+	process.env.PI_SAFETY_GATE_MODE = "standard";
+	resetModeOverride();
+	const cmds: Record<string, any> = {};
+	gate({ on: () => {}, registerCommand: (n: string, o: any) => { cmds[n] = o; }, registerShortcut: () => {} } as any);
+	await cmds.gate.handler("yolo", { ui: { notify() {}, setWidget() {} } });
+	expect(process.env.PI_SAFETY_GATE_MODE === "standard", "命令切换不应改 process.env", String(process.env.PI_SAFETY_GATE_MODE));
+
+	resetModeOverride();
+	if (prevEnv === undefined) delete process.env.PI_SAFETY_GATE_MODE; else process.env.PI_SAFETY_GATE_MODE = prevEnv;
+	if (prevCfg === undefined) delete process.env.PI_SAFETY_GATE_CONFIG; else process.env.PI_SAFETY_GATE_CONFIG = prevCfg;
+	if (prevLog === undefined) delete process.env.PI_SAFETY_GATE_LOG; else process.env.PI_SAFETY_GATE_LOG = prevLog;
 	rmSync(dir, { recursive: true, force: true });
 }
 

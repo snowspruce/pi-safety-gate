@@ -64,7 +64,7 @@ pi 会忽略这些多出来的字段在前台执行，曾把子 agent 挂死 1h1
 }
 ```
 
-- `deny` 匹配 bash/bg_run 命令文本，`denyPaths` 匹配 write/edit 路径（都支持字符串或 `{ "commandRe": "..." }` 写法）
+- `deny` 匹配 bash/bg_run/powershell 命令文本（`powershell` 仅接入 POSIX 规则引擎：可用 deny/凭据/路径规则，不识别 `Remove-Item` 等 PowerShell 原生语法），`denyPaths` 匹配 write/edit 路径（都支持字符串或 `{ "commandRe": "..." }` 写法）
 - `disableYolo: true` 时 yolo 退化为 standard（对齐 Gemini CLI 的 `disableYoloMode`），widget 与 `/gate` 显示的是**生效模式**
 - 文件路径可用 `PI_SAFETY_GATE_POLICY` 覆盖；另有 `PI_SAFETY_GATE_CONFIG`（模式文件）、`PI_SAFETY_GATE_LOG`（日志文件）
 
